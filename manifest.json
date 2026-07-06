@@ -1,0 +1,17 @@
+{
+  "name": "Eyebliss",
+  "short_name": "Eyebliss",
+  "description": "On-device eye-gaze bliss board reader with text to speech.",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0f111e",
+  "theme_color": "#1e90ff",
+  "icons": [
+    {
+      "src": "images/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

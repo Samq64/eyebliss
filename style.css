@@ -1,0 +1,458 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b0f1c;
+  --bg2: #101731;
+  --card: rgba(255, 255, 255, 0.06);
+  --card-border: rgba(255, 255, 255, 0.1);
+  --text: #eef2ff;
+  --muted: #93a0c4;
+  --accent: #4cc2ff;
+  --accent-2: #7c5cff;
+  --ok: #35d07f;
+  --warn: #ffb454;
+  --radius: 16px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: radial-gradient(1200px 600px at 50% -100px, var(--bg2), var(--bg));
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+main {
+  width: 100%;
+  max-width: 560px;
+  padding: 0 1rem;
+  flex-grow: 1;
+}
+
+/* ---- top bar ---- */
+
+.topbar {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.brand img {
+  border-radius: 8px;
+}
+
+.pill {
+  margin-left: auto;
+  font-size: 0.85rem;
+  padding: 0.3rem 0.75rem;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  white-space: nowrap;
+}
+
+.pill[data-kind="ok"] {
+  color: var(--ok);
+}
+.pill[data-kind="warn"] {
+  color: var(--warn);
+}
+.pill[data-kind="active"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.iconBtn {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 1.4rem;
+  cursor: pointer;
+  padding: 0.2rem;
+}
+
+/* ---- start screen ---- */
+
+.hero {
+  text-align: center;
+  padding: 1.5rem 0 0.5rem;
+}
+
+.hero img {
+  border-radius: 18px;
+}
+
+.hero h1 {
+  margin: 0.5rem 0 0.25rem;
+  font-size: 2rem;
+  font-weight: 700;
+}
+
+.tagline {
+  color: var(--muted);
+  margin: 0 auto;
+  max-width: 34ch;
+  line-height: 1.5;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  padding: 0.9rem 1.1rem;
+  margin: 0.9rem 0;
+  line-height: 1.55;
+}
+
+.steps div + div {
+  margin-top: 0.35rem;
+}
+
+.steps b {
+  color: var(--accent);
+  margin-right: 0.35rem;
+}
+
+.privacy {
+  color: var(--muted);
+}
+
+.privacy b {
+  color: var(--text);
+}
+
+.startRow {
+  display: flex;
+  gap: 0.6rem;
+  margin: 1.2rem 0 1.5rem;
+}
+
+.startRow select {
+  flex-grow: 1;
+}
+
+/* ---- shared controls ---- */
+
+button,
+select,
+input[type="number"] {
+  font: inherit;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+  padding: 0.6rem 0.9rem;
+}
+
+button {
+  cursor: pointer;
+  transition: transform 80ms ease, background 150ms ease;
+}
+
+button:active {
+  transform: scale(0.97);
+}
+
+button.primary {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  border: none;
+  color: #fff;
+  font-weight: 600;
+}
+
+button.big {
+  font-size: 1.15rem;
+  padding: 0.7rem 2rem;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---- app screen ---- */
+
+#videoWrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: #000;
+  border-radius: var(--radius);
+  overflow: hidden;
+  border: 1px solid var(--card-border);
+}
+
+#video,
+#overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+#video.mirrored {
+  transform: scaleX(-1);
+}
+
+#digitFlash {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 7rem;
+  font-weight: 800;
+  color: #fff;
+  text-shadow: 0 0 24px rgba(76, 194, 255, 0.9), 0 0 6px #000;
+  opacity: 0;
+  pointer-events: none;
+}
+
+#digitFlash.show {
+  animation: flash 0.9s ease-out;
+}
+
+@keyframes flash {
+  0% {
+    opacity: 1;
+    transform: scale(1.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+#codeSlots {
+  display: flex;
+  justify-content: center;
+  gap: 0.7rem;
+  margin: 0.9rem 0 0.4rem;
+}
+
+#codeSlots span {
+  width: 3rem;
+  height: 3.4rem;
+  display: grid;
+  place-items: center;
+  font-size: 1.9rem;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+
+#codeSlots span.filled {
+  color: var(--text);
+  border-color: var(--accent);
+  box-shadow: 0 0 12px rgba(76, 194, 255, 0.25);
+}
+
+#wordCard {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  min-height: 4.6rem;
+  display: grid;
+  place-items: center;
+  padding: 0.6rem 1rem;
+  margin: 0.5rem 0;
+  text-align: center;
+}
+
+#output {
+  font-size: clamp(1.6rem, 7vw, 2.4rem);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.controls {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.5rem;
+  margin: 0.6rem 0;
+}
+
+.controls button {
+  padding: 0.7rem 0.2rem;
+  font-size: 0.95rem;
+  white-space: nowrap;
+}
+
+.manualRow {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--muted);
+  margin: 0.7rem 0;
+  font-size: 0.95rem;
+}
+
+.manualRow input {
+  width: 6em;
+  text-align: center;
+}
+
+#historyCard h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1rem;
+  color: var(--muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+#list {
+  margin: 0;
+  padding-left: 1.4rem;
+}
+
+#list li {
+  cursor: pointer;
+  padding: 0.2rem 0;
+}
+
+#list li span {
+  float: right;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- dialogs ---- */
+
+dialog {
+  background: var(--bg2);
+  color: var(--text);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  max-width: 26rem;
+  width: calc(100% - 2rem);
+  padding: 1.2rem 1.4rem;
+}
+
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(3px);
+}
+
+dialog h2 {
+  margin-top: 0;
+}
+
+dialog h2 small {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+dialog ul {
+  color: var(--muted);
+  padding-left: 1.2rem;
+  line-height: 1.6;
+}
+
+dialog .row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+#tuneBig {
+  font-size: 5rem;
+  font-weight: 800;
+  text-align: center;
+  margin: 0.4rem;
+  transition: color 150ms;
+}
+
+#tuneBig.capturing {
+  color: var(--accent);
+}
+
+#tuneStep p {
+  text-align: center;
+  min-height: 1.4em;
+}
+
+progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.setting {
+  display: block;
+  margin: 0.9rem 0;
+}
+
+.setting small {
+  display: block;
+  color: var(--muted);
+}
+
+.setting input[type="range"] {
+  width: 100%;
+}
+
+.setting select {
+  max-width: 100%;
+  width: 100%;
+  margin-top: 0.3rem;
+}
+
+.setting.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tuneRow {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+#tuneState {
+  color: var(--ok);
+  font-size: 0.9rem;
+}
+
+/* ---- footer ---- */
+
+footer {
+  padding: 0.8rem 1rem 1.2rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+footer a {
+  color: var(--accent);
+}
+
+.center {
+  text-align: center;
+}

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#1e90ff"/>
+  <ellipse cx="256" cy="256" rx="176" ry="120" fill="#fff" stroke="#0b3d66" stroke-width="16"/>
+  <circle cx="256" cy="256" r="64" fill="#0b3d66"/>
+  <circle cx="280" cy="232" r="18" fill="#fff"/>
+  <text x="256" y="96" font-family="Arial, sans-serif" font-size="64" font-weight="bold" fill="#fff" text-anchor="middle">2</text>
+  <text x="96" y="280" font-family="Arial, sans-serif" font-size="64" font-weight="bold" fill="#fff" text-anchor="middle">5</text>
+  <text x="416" y="280" font-family="Arial, sans-serif" font-size="64" font-weight="bold" fill="#fff" text-anchor="middle">4</text>
+  <text x="256" y="472" font-family="Arial, sans-serif" font-size="64" font-weight="bold" fill="#fff" text-anchor="middle">7</text>
+</svg>

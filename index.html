@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Eyebliss reads bliss board eye directions with the camera — entirely on this device — and speaks the words aloud. No setup, no calibration."
+    />
+    <meta name="theme-color" content="#0b0f1c" />
+    <link rel="manifest" href="manifest.json" />
+    <link rel="icon" href="images/icon.svg" />
+    <link rel="stylesheet" href="style.css" />
+    <title>Eyebliss</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="images/icon.svg" alt="" width="28" height="28" />
+        <span>Eyebliss</span>
+      </div>
+      <span id="status" class="pill" data-kind="ok">Loading…</span>
+      <button id="settingsBtn" class="iconBtn" title="Settings" aria-label="Settings">⚙</button>
+    </header>
+    <noscript><p class="center">Please enable JavaScript.</p></noscript>
+
+    <main>
+      <section id="startScreen">
+        <div class="hero">
+          <img src="images/icon.svg" alt="" width="72" height="72" />
+          <h1>Eyebliss</h1>
+          <p class="tagline">
+            Point the camera at the bliss board user. Eyebliss reads their eye
+            direction and speaks the words — no typing, no setup.
+          </p>
+        </div>
+
+        <div class="card steps">
+          <div><b>1.</b> They look toward a digit and hold</div>
+          <div><b>2.</b> Beep — digit entered, eyes back to center</div>
+          <div><b>3.</b> Four digits and the word is spoken aloud</div>
+        </div>
+
+        <div class="card privacy">
+          🔒 <b>Private by design.</b> The camera is processed entirely on this
+          device. No video or data ever leaves it — it even works offline.
+        </div>
+
+        <div class="startRow">
+          <select id="facingSelect" aria-label="Camera">
+            <option value="environment">Rear camera (pointed at them)</option>
+            <option value="user">Front camera (self / testing)</option>
+          </select>
+          <button id="startBtn" class="primary big">Start</button>
+        </div>
+      </section>
+
+      <section id="appScreen" hidden>
+        <div id="videoWrap">
+          <video id="video" playsinline muted></video>
+          <canvas id="overlay"></canvas>
+          <div id="digitFlash"></div>
+        </div>
+
+        <div id="codeSlots" aria-label="Current code">
+          <span>·</span><span>·</span><span>·</span><span>·</span>
+        </div>
+
+        <div id="wordCard">
+          <div id="output">Ready when they are.</div>
+        </div>
+
+        <div class="controls">
+          <button id="speakBtn" title="Speak the last word again">🔊 Speak</button>
+          <button id="backspaceBtn" title="Remove last digit (or they blink ~1 s)">⌫ Undo</button>
+          <button id="clearBtn" title="Clear the code (or they blink ~3 s)">Clear</button>
+          <button id="testBtn" title="Measure gaze accuracy">✓ Test</button>
+        </div>
+
+        <div class="manualRow">
+          <label for="numBox">Type a code:</label>
+          <input
+            type="number"
+            id="numBox"
+            min="0"
+            max="2330"
+            placeholder="0002"
+            autocomplete="off"
+          />
+        </div>
+
+        <section id="historyCard" class="card" hidden>
+          <h2>History</h2>
+          <ol id="list"></ol>
+        </section>
+      </section>
+
+      <dialog id="tuneDialog">
+        <h2>Fine-tune <small>(optional)</small></h2>
+        <div id="tuneIntro">
+          <p>
+            Eyebliss works with no setup, but a 15-second tune can sharpen
+            accuracy for one person. It's remembered on this device — do it
+            once, not every time.
+          </p>
+          <ul>
+            <li>Voice prompts will name five gaze positions.</li>
+            <li>They hold each gaze until the beep.</li>
+            <li>Head still — eyes only.</li>
+          </ul>
+        </div>
+        <div id="tuneStep" hidden>
+          <div id="tuneBig">●</div>
+          <p id="tuneText"></p>
+          <progress id="tuneProgress" max="5" value="0"></progress>
+        </div>
+        <p id="tuneResult" hidden></p>
+        <div class="row">
+          <button id="tuneCancel">Cancel</button>
+          <button id="tuneStart" class="primary">Start</button>
+        </div>
+      </dialog>
+
+      <dialog id="settingsDialog">
+        <h2>Settings</h2>
+        <label class="setting">
+          Hold time to enter a digit: <span id="dwellLabel"></span>
+          <input type="range" id="dwellRange" min="400" max="1500" step="50" />
+        </label>
+        <label class="setting">
+          Eye travel needed: <span id="reachLabel"></span>
+          <input type="range" id="reachRange" min="0.45" max="0.85" step="0.05" />
+          <small>Lower = small eye movements select digits sooner.</small>
+        </label>
+        <label class="setting checkbox">
+          <input type="checkbox" id="speakDigitsCheck" /> Speak each digit
+        </label>
+        <label class="setting checkbox">
+          <input type="checkbox" id="mirrorCheck" /> Self mode: mirror view, digits from
+          your own point of view (4 = your right)
+        </label>
+        <label class="setting checkbox">
+          <input type="checkbox" id="diagCheck" /> Show tracking numbers (troubleshooting)
+        </label>
+        <label class="setting">
+          Camera:
+          <select id="cameraSelect"></select>
+        </label>
+        <label class="setting">
+          Voice:
+          <select id="voiceSelect"></select>
+        </label>
+        <label class="setting">
+          Speech rate:
+          <input type="range" id="rateRange" min="0.5" max="1.5" step="0.1" />
+        </label>
+        <div class="setting tuneRow">
+          <button id="tuneBtn">Fine-tune for this person…</button>
+          <button id="tuneResetBtn" hidden>Remove tuning</button>
+          <span id="tuneState"></span>
+        </div>
+        <div class="row">
+          <button id="settingsClose" class="primary">Close</button>
+        </div>
+      </dialog>
+    </main>
+
+    <footer>
+      <small>
+        All eye tracking runs on-device — nothing is uploaded, ever. ·
+        <a href="https://samq64.github.io/blissboard/">Manual version</a>
+      </small>
+    </footer>
+    <script type="module" src="js/app.js"></script>
+  </body>
+</html>
