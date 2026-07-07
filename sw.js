@@ -1,4 +1,4 @@
-const CACHE = "eyebliss-v5";
+const CACHE = "eyebliss-v7";
 
 const ASSETS = [
   "./",

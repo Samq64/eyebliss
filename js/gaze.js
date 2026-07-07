@@ -21,6 +21,7 @@ export async function createLandmarker() {
     runningMode: "VIDEO",
     numFaces: 1,
     outputFaceBlendshapes: true,
+    outputFacialTransformationMatrixes: true, // head pose, for motion compensation
   });
   try {
     return await FaceLandmarker.createFromOptions(fileset, options("GPU"));
@@ -73,6 +74,23 @@ export function extractFrame(result, videoWidth, videoHeight) {
   const a = eyeFeatures(lm, EYE_A, videoWidth, videoHeight);
   const b = eyeFeatures(lm, EYE_B, videoWidth, videoHeight);
   const bs = blendshapeMap(result);
+
+  // Head pose from the facial transformation matrix (4x4, column-major). Its
+  // third column is the face-forward axis expressed in camera space; how far
+  // that axis tilts off the camera axis is a roll-free measure of head yaw and
+  // pitch. Camera space is +x right, +y up — so headYaw > 0 when the nose
+  // points image-right, headPitch > 0 when the face tilts up. (headPitch is
+  // thus opposite in sign to gy, which is +down.) Used to subtract head motion
+  // from the gaze estimate; signs are worth confirming on the diagnostics
+  // overlay, matching how the gx/gy conventions were verified.
+  let headYaw = 0, headPitch = 0;
+  const tm = result.facialTransformationMatrixes?.[0]?.data;
+  if (tm) {
+    const fx = tm[8], fy = tm[9], fz = tm[10];
+    const n = Math.hypot(fx, fy, fz) || 1;
+    headYaw = fx / n;
+    headPitch = fy / n;
+  }
   // Blendshape "Left"/"Right" follow the image-left/right convention here;
   // verified to agree in sign with the iris-based estimate.
   const bx =
@@ -97,6 +115,8 @@ export function extractFrame(result, videoWidth, videoHeight) {
     gx: 0.65 * (((a.h - b.h) / 2) / 0.15) + 0.35 * (bx / 1.2),
     gy: 0.5 * (((a.v - b.v) / 2) / 0.1) + 0.5 * (-by / 1.0),
     blink,
+    headYaw,
+    headPitch,
     openA: a.open,
     openB: b.open,
     // Eye-width asymmetry grows as the head turns away from the camera.
@@ -120,6 +140,12 @@ const SECTORS = [
 ];
 const BOUNDARY_GUARD = 5; // degrees near a sector edge that classify as "?"
 
+// Sector-center angle per digit (degrees, 90° = up), matching SECTORS. Used
+// for the on-screen overlay and as the target direction for implicit
+// calibration. Keyed by observer-frame digit (the frame the classifier works
+// in); self mode converts through MIRROR_MAP before looking a digit up here.
+export const DIGIT_ANGLE = { 4: 0, 0: 45, 1: 75, 2: 105, 3: 135, 5: 180, 8: 230, 7: 270, 6: 310 };
+
 // Digit meanings flipped left-right, for self mode: the eyes.svg layout is
 // the observer's view of the eyes, so a person watching themselves needs the
 // mirror image of it (4 = "my right", not "my left").
@@ -127,6 +153,107 @@ export const MIRROR_MAP = { 0: "3", 1: "2", 2: "1", 3: "0", 4: "5", 5: "4", 6: "
 
 const TUNE_KEY = "eyebliss.tune.v2";
 const GAINS_KEY = "eyebliss.gains.v1";
+const CALIB_KEY = "eyebliss.calib.v1";
+
+// Implicit calibration: a ridge-regularized affine map (2x2 + offset) applied
+// to the normalized gaze vector, learned from moments where we actually know
+// where the person was looking — a completed valid word, or an accuracy-test
+// prompt. No dedicated calibration step; the mapping just sharpens with use.
+// The ridge prior is the identity map, so with little data it stays a no-op
+// and only bends as evidence accumulates. Each target preserves its glance's
+// magnitude, so this corrects direction (which sector) without disturbing the
+// reach gating that separates a real glance from rest.
+const CALIB_LAMBDA = 8; // strength of the identity prior, in pseudo-samples
+const CALIB_MIN_N = 6; // stay at identity until this many real samples land
+
+// Solve a 3x3 linear system by Gaussian elimination with partial pivoting.
+// Returns null if singular.
+function solve3(M, b) {
+  const a = [
+    [M[0][0], M[0][1], M[0][2], b[0]],
+    [M[1][0], M[1][1], M[1][2], b[1]],
+    [M[2][0], M[2][1], M[2][2], b[2]],
+  ];
+  for (let col = 0; col < 3; col++) {
+    let piv = col;
+    for (let r = col + 1; r < 3; r++) if (Math.abs(a[r][col]) > Math.abs(a[piv][col])) piv = r;
+    if (Math.abs(a[piv][col]) < 1e-12) return null;
+    [a[col], a[piv]] = [a[piv], a[col]];
+    for (let r = 0; r < 3; r++) {
+      if (r === col) continue;
+      const f = a[r][col] / a[col][col];
+      for (let k = col; k < 4; k++) a[r][k] -= f * a[col][k];
+    }
+  }
+  return [a[0][3] / a[0][0], a[1][3] / a[1][1], a[2][3] / a[2][2]];
+}
+
+// Accumulates labeled (observed vector -> target vector) pairs as running
+// sufficient statistics (so no raw points are kept), and refits two ridge
+// regressions — one per output axis — toward the identity map.
+class Calibrator {
+  constructor() {
+    this._blank();
+    try {
+      const s = JSON.parse(localStorage.getItem(CALIB_KEY) || "null");
+      if (s && s.A && s.bx && s.by) {
+        this.A = s.A;
+        this.bx = s.bx;
+        this.by = s.by;
+        this.n = s.n || 0;
+      }
+    } catch {
+      /* ignore corrupt state */
+    }
+    this._solve();
+  }
+
+  _blank() {
+    this.A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; // Σ z·zᵀ, with z = [x, y, 1]
+    this.bx = [0, 0, 0]; // Σ z·targetX
+    this.by = [0, 0, 0]; // Σ z·targetY
+    this.n = 0;
+    this.wx = [1, 0, 0]; // identity until data says otherwise
+    this.wy = [0, 1, 0];
+  }
+
+  reset() {
+    this._blank();
+    localStorage.removeItem(CALIB_KEY);
+  }
+
+  add(x, y, tx, ty) {
+    const z = [x, y, 1];
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) this.A[i][j] += z[i] * z[j];
+      this.bx[i] += z[i] * tx;
+      this.by[i] += z[i] * ty;
+    }
+    this.n++;
+    this._solve();
+    localStorage.setItem(CALIB_KEY, JSON.stringify({ A: this.A, bx: this.bx, by: this.by, n: this.n }));
+  }
+
+  _solve() {
+    const l = CALIB_LAMBDA;
+    const M = [
+      [this.A[0][0] + l, this.A[0][1], this.A[0][2]],
+      [this.A[1][0], this.A[1][1] + l, this.A[1][2]],
+      [this.A[2][0], this.A[2][1], this.A[2][2] + l],
+    ];
+    // (ZᵀZ + λI) w = Zᵀt + λ·w₀, with w₀ the identity row for each axis.
+    this.wx = solve3(M, [this.bx[0] + l, this.bx[1], this.bx[2]]) || [1, 0, 0];
+    this.wy = solve3(M, [this.by[0], this.by[1] + l, this.by[2]]) || [0, 1, 0];
+  }
+
+  apply(x, y) {
+    if (this.n < CALIB_MIN_N) return { x, y };
+    return {
+      x: this.wx[0] * x + this.wx[1] * y + this.wx[2],
+      y: this.wy[0] * x + this.wy[1] * y + this.wy[2],
+    };
+  }
+}
 
 const DEFAULT_PARAMS = {
   cx: 0, // resting-gaze center offset
@@ -153,6 +280,20 @@ const GAIN_TAU_MS = 15000;
 // downward glance), so classification is gated well below the "closed" level.
 export const BLINK_GATE = 0.35;
 
+// Head-motion compensation. The iris-in-corner gaze estimate is head-relative
+// but not head-pose-invariant: when the head turns or tilts while the eyes
+// hold still, the apparent iris offset shifts and reads as a false glance.
+// Subtracting a scaled head-pose *deviation from rest* removes that. Only the
+// deviation is used (a slow baseline follows the person's resting posture), so
+// it is inert at rest and only acts while the head is actually moving — which
+// also makes the sign easy to verify: turn the head with the eyes centered and
+// the gaze dot should stay put, not swing. Signs are chosen for the
+// counter-rotation case (eyes hold fixation as the head turns); if the
+// diagnostics overlay shows the correction pushing the wrong way, flip the
+// offending coefficient. Kept modest so a wrong guess can't badly overcorrect.
+const HEAD_K = { x: 0.5, y: -0.5 }; // gxc = gx + K.x·Δyaw,  gyc = gy + K.y·Δpitch
+const HEAD_TAU_MS = 3000; // resting head-pose baseline time constant
+
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 // Debug switch (?nolock): disables the median center lock so automated tests
@@ -166,6 +307,10 @@ export class GazeMapper {
     // Live center baseline, self-adjusting; starts at the tuned/default center.
     this.c = { x: this.p.cx, y: this.p.cy };
     this.g = { ...GAIN_INIT, ...(this.loadGains() || {}) };
+    this.calib = new Calibrator();
+    // Slow-tracking resting head pose; compensation subtracts deviations from it.
+    this.head = { yaw: 0, pitch: 0, init: false };
+    this.headComp = true;
     this.lastT = null;
     // Median-based center lock. The resting gaze can be strongly biased
     // relative to the camera (e.g. a laptop webcam above the screen reads
@@ -183,6 +328,7 @@ export class GazeMapper {
     this.hist = [];
     this.lockUpdates = 0;
     this.stable = NOLOCK;
+    this.head.init = false; // new camera/posture → re-learn resting head pose
   }
 
   _centerLock(frame, now) {
@@ -233,6 +379,7 @@ export class GazeMapper {
     this.g = { x: 1, up: 1, dn: 1 };
     localStorage.setItem(TUNE_KEY, JSON.stringify(params));
     this.saveGains();
+    this.calib.reset(); // relearn the affine correction on top of the new base
   }
 
   resetTune() {
@@ -241,6 +388,7 @@ export class GazeMapper {
     this.p = { ...DEFAULT_PARAMS };
     this.c = { x: 0, y: 0 };
     this.g = { ...GAIN_INIT };
+    this.calib.reset();
   }
 
   get tuned() {
@@ -262,13 +410,32 @@ export class GazeMapper {
   // Normalized gaze vector: x,y in units of "reach", y > 0 = down.
   // Also adapts the auto-gains (attack instantly, decay slowly).
   vector(frame, now = performance.now()) {
-    const x0 = (frame.gx - this.c.x) / this.p.sx;
-    const y0raw = frame.gy - this.c.y;
-    const y0 = y0raw / (y0raw < 0 ? this.p.syUp : this.p.syDn);
-
     const dt = this.lastT === null ? 0 : Math.min(now - this.lastT, 1000);
     this.lastT = now;
-    const decay = Math.exp(-dt / GAIN_TAU_MS);
+
+    // Head-motion compensation (see HEAD_K). The baseline follows resting pose
+    // slowly, so only genuine head movement produces a nonzero deviation.
+    if (!this.head.init) {
+      this.head.yaw = frame.headYaw;
+      this.head.pitch = frame.headPitch;
+      this.head.init = true;
+    } else {
+      const ah = 1 - Math.exp(-dt / HEAD_TAU_MS);
+      this.head.yaw += ah * (frame.headYaw - this.head.yaw);
+      this.head.pitch += ah * (frame.headPitch - this.head.pitch);
+    }
+    const gx = this.headComp ? frame.gx + HEAD_K.x * (frame.headYaw - this.head.yaw) : frame.gx;
+    const gy = this.headComp ? frame.gy + HEAD_K.y * (frame.headPitch - this.head.pitch) : frame.gy;
+
+    const x0 = (gx - this.c.x) / this.p.sx;
+    const y0raw = gy - this.c.y;
+    const y0 = y0raw / (y0raw < 0 ? this.p.syUp : this.p.syDn);
+    // Attack always (a bigger glance instantly widens the known range), but let
+    // the range decay back only while the center is still settling. Once
+    // locked, the learned reach holds steady so the mapping stops drifting
+    // under the user — a stationary target is one they can learn to hit. A
+    // posture change re-opens the lock (stable → false), which resumes decay.
+    const decay = this.stable ? 1 : Math.exp(-dt / GAIN_TAU_MS);
     this.g.x = clamp(Math.max(Math.abs(x0), this.g.x * decay), GAIN_MIN.x, GAIN_MAX.x);
     if (y0 < 0) {
       this.g.up = clamp(Math.max(-y0, this.g.up * decay), GAIN_MIN.up, GAIN_MAX.up);
@@ -276,19 +443,41 @@ export class GazeMapper {
       this.g.dn = clamp(Math.max(y0, this.g.dn * decay), GAIN_MIN.dn, GAIN_MAX.dn);
     }
 
-    const x = x0 / this.g.x;
-    const y = y0 / (y0 < 0 ? this.g.up : this.g.dn);
-    return { x, y, m: Math.hypot(x, y) };
+    // Uncorrected normalized vector (rx, ry): this is what implicit
+    // calibration learns from. The corrected vector (x, y) is what drives
+    // classification.
+    const rx = x0 / this.g.x;
+    const ry = y0 / (y0 < 0 ? this.g.up : this.g.dn);
+    const c = this.calib.apply(rx, ry);
+    return { x: c.x, y: c.y, m: Math.hypot(c.x, c.y), rx, ry };
+  }
+
+  // Feed a labeled example: the person was looking toward observer-frame
+  // `digit` when the uncorrected normalized vector was (rx, ry). The target
+  // keeps the sample's own magnitude, so only its direction is corrected —
+  // reach gating is left untouched.
+  addSample(digit, rx, ry) {
+    const ang = DIGIT_ANGLE[digit];
+    if (ang === undefined) return; // "C"/"?" carry no direction
+    const r = Math.hypot(rx, ry);
+    if (r < 1e-3) return;
+    const rad = (ang * Math.PI) / 180;
+    this.calib.add(rx, ry, r * Math.cos(rad), -r * Math.sin(rad));
+  }
+
+  resetCalib() {
+    this.calib.reset();
   }
 
   // reach = how far (0..1 of the person's own deflection) the gaze must
   // travel to count as a digit. Below reach*0.62 counts as center/rest.
   classify(frame, reach = 0.6, now = performance.now()) {
     if (frame.blink > BLINK_GATE) {
-      return this._result("?", 0, 0, 0, true);
+      return this._result("?", { x: 0, y: 0, m: 0, rx: 0, ry: 0 }, true);
     }
     this._centerLock(frame, now);
-    const { x, y, m } = this.vector(frame, now);
+    const v = this.vector(frame, now);
+    const { x, y, m } = v;
     if (m < reach * 0.62) {
       // Near rest: let the center baseline also drift smoothly toward the
       // current gaze for fine correction between median-lock updates.
@@ -296,24 +485,33 @@ export class GazeMapper {
       this.c.y += 0.01 * (frame.gy - this.c.y);
       this.c.x = clamp(this.c.x, -1.2, 1.2);
       this.c.y = clamp(this.c.y, -1.2, 1.2);
-      return this._result("C", x, y, m);
+      return this._result("C", v);
     }
-    if (m < reach) return this._result("?", x, y, m);
+    if (m < reach) return this._result("?", v);
     let deg = (Math.atan2(-y, x) * 180) / Math.PI; // 90° = up
     if (deg < -30) deg += 360; // into [-30, 330)
     for (const s of SECTORS) {
       if (deg >= s.a && deg < s.b) {
         if (deg < s.a + BOUNDARY_GUARD || deg > s.b - BOUNDARY_GUARD) {
-          return this._result("?", x, y, m);
+          return this._result("?", v);
         }
-        return this._result(s.d, x, y, m);
+        return this._result(s.d, v);
       }
     }
-    return this._result("?", x, y, m);
+    return this._result("?", v);
   }
 
-  _result(cls, x, y, m, gated = false) {
-    return { cls, x, y, m, gated, gains: this.g, center: this.c, stable: this.stable };
+  _result(cls, v, gated = false) {
+    return {
+      cls,
+      x: v.x, y: v.y, m: v.m,
+      rx: v.rx, ry: v.ry, // uncorrected vector, for implicit calibration
+      gated,
+      gains: this.g,
+      center: this.c,
+      head: { yaw: this.head.yaw, pitch: this.head.pitch },
+      stable: this.stable,
+    };
   }
 }
 

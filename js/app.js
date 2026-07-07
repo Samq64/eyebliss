@@ -1,5 +1,5 @@
 import words from "./words.js";
-import { createLandmarker, extractFrame, GazeMapper, tuneFromSamples, MIRROR_MAP } from "./gaze.js";
+import { createLandmarker, extractFrame, GazeMapper, tuneFromSamples, MIRROR_MAP, DIGIT_ANGLE } from "./gaze.js";
 import * as speech from "./speech.js";
 
 if ("serviceWorker" in navigator) {
@@ -18,6 +18,7 @@ const settings = Object.assign(
     reach: 0.6,
     speakDigits: true,
     mirror: false,
+    headComp: true,
     diag: false,
     facing: "environment",
     deviceId: null,
@@ -47,6 +48,7 @@ const slots = [...document.querySelectorAll("#codeSlots span")];
 // State
 
 const mapper = new GazeMapper();
+mapper.headComp = settings.headComp;
 let landmarker = null;
 let mode = "track"; // track | tune | test
 let running = false;
@@ -69,9 +71,19 @@ let testResolver = null;
 
 const DIGIT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const fmt = (v) => (v >= 0 ? "+" : "") + v.toFixed(2); // signed 2-dp, for diagnostics
 
-// Sector-center angles for the overlay (degrees, 90° = up). Matches gaze.js.
-const DIGIT_ANGLE = { 4: 0, 0: 45, 1: 75, 2: 105, 3: 135, 5: 180, 8: 230, 7: 270, 6: 310 };
+// Implicit calibration: labeled samples are collected in the observer frame the
+// classifier works in. In self (mirror) mode the reported/committed digit is
+// the user's own — e.g. their "4" is the observer's "5" — so convert back
+// through MIRROR_MAP before using DIGIT_ANGLE. Partner/rear mode is already
+// observer-frame, so this is a no-op there.
+const observerDigit = (userDigit) => (settings.mirror ? MIRROR_MAP[userDigit] : userDigit);
+// Buffer of {d, rx, ry} for the digits of the in-progress code, and the raw
+// vector captured at the last commit (used by the accuracy test). A code that
+// resolves to a real word confirms its digits were right → free calibration.
+let pendingSamples = [];
+let lastCommitVec = null;
 
 function setStatus(text, kind = "ok") {
   statusEl.textContent = text;
@@ -277,7 +289,11 @@ function commitDigit(d) {
   speech.beep(880, 0.08);
   flashDigit(d);
   mapper.saveGains(); // a deliberate selection is a good moment to persist the learned range
+  // Uncorrected gaze vector at the moment of commit — the raw input implicit
+  // calibration learns from, in the observer frame.
+  const vec = lastResult && lastResult.rx !== undefined ? { rx: lastResult.rx, ry: lastResult.ry } : null;
   if (testResolver) {
+    lastCommitVec = vec;
     const r = testResolver;
     testResolver = null;
     r(d);
@@ -285,6 +301,7 @@ function commitDigit(d) {
   }
   if (mode !== "track") return;
   code.push(d);
+  if (vec) pendingSamples.push({ d, rx: vec.rx, ry: vec.ry });
   renderSlots();
   if (settings.speakDigits && code.length < 4) speech.speak(DIGIT_WORDS[+d]);
   if (code.length === 4) finishWord();
@@ -307,9 +324,15 @@ function renderSlots() {
 async function finishWord() {
   const key = code.join("");
   const word = words[key];
+  const samples = pendingSamples.slice();
   code.length = 0;
+  pendingSamples = [];
   setTimeout(renderSlots, 900);
   if (word) {
+    // A valid word means the four digits were almost certainly correct (a
+    // wrong glance usually yields no word), so use them as ground-truth
+    // calibration samples. Invalid codes are ambiguous and get discarded.
+    for (const s of samples) mapper.addSample(observerDigit(s.d), s.rx, s.ry);
     lastWord = word;
     output.textContent = word;
     addHistory(key, word);
@@ -328,6 +351,7 @@ function handleBlinkGesture(dur) {
   if (dur >= 2500) {
     if (code.length) {
       code.length = 0;
+      pendingSamples = [];
       renderSlots();
       speech.buzz();
       speech.speak("Cleared");
@@ -340,6 +364,7 @@ function handleBlinkGesture(dur) {
 function backspace() {
   if (!code.length) return;
   code.pop();
+  pendingSamples.pop();
   renderSlots();
   speech.beep(330, 0.12);
   speech.speak("Deleted");
@@ -411,6 +436,8 @@ function drawOverlay(frame) {
       `x ${lastResult.x >= 0 ? "+" : ""}${lastResult.x.toFixed(2)}  y ${lastResult.y >= 0 ? "+" : ""}${lastResult.y.toFixed(2)}  m ${lastResult.m.toFixed(2)}${lastResult.gated ? "  blink" : ""}`,
       `gain x ${lastResult.gains.x.toFixed(2)}  up ${lastResult.gains.up.toFixed(2)}  dn ${lastResult.gains.dn.toFixed(2)}`,
       `ctr ${lastResult.center.x >= 0 ? "+" : ""}${lastResult.center.x.toFixed(2)} ${lastResult.center.y >= 0 ? "+" : ""}${lastResult.center.y.toFixed(2)}  ${lastResult.stable ? "locked" : "locking…"}`,
+      // Head pose: Δ is the deviation from resting posture that gets compensated.
+      `head yaw ${fmt(frame.headYaw)} pit ${fmt(frame.headPitch)}  Δ ${fmt(frame.headYaw - lastResult.head.yaw)} ${fmt(frame.headPitch - lastResult.head.pitch)}${settings.headComp ? "" : "  off"}`,
     ];
     octx.font = `${Math.max(13, W * 0.022)}px ui-monospace, monospace`;
     octx.textAlign = "left";
@@ -579,6 +606,11 @@ async function runTest() {
       }, 8000);
     });
     done++;
+    // We told them which number to look at, so the prompt is ground truth —
+    // feed it to the calibrator whether or not the classification was right
+    // (the corrective cases are exactly the ones worth learning from).
+    if (got !== null && lastCommitVec) mapper.addSample(observerDigit(t), lastCommitVec.rx, lastCommitVec.ry);
+    lastCommitVec = null;
     if (got === t) {
       hits++;
       speech.beep(990, 0.1);
@@ -631,6 +663,14 @@ function initSettingsUI() {
     settings.mirror = mirror.checked;
     saveSettings();
     applyMirror();
+  });
+
+  const headComp = $("headCompCheck");
+  headComp.checked = settings.headComp;
+  headComp.addEventListener("change", () => {
+    settings.headComp = headComp.checked;
+    mapper.headComp = headComp.checked;
+    saveSettings();
   });
 
   const diag = $("diagCheck");
@@ -724,6 +764,7 @@ $("speakBtn").addEventListener("click", () => {
 $("backspaceBtn").addEventListener("click", backspace);
 $("clearBtn").addEventListener("click", () => {
   code.length = 0;
+  pendingSamples = [];
   renderSlots();
 });
 $("testBtn").addEventListener("click", () => runTest());
