@@ -1,5 +1,5 @@
 import words from "./words.js";
-import { createLandmarker, extractFrame, GazeMapper, tuneFromSamples, MIRROR_MAP, DIGIT_ANGLE } from "./gaze.js";
+import { createLandmarker, extractFrame, GazeMapper, MIRROR_MAP, DIGIT_ANGLE } from "./gaze.js";
 import * as speech from "./speech.js";
 
 // Register the PWA service worker — except on localhost. Its cache-first
@@ -58,7 +58,7 @@ const slots = [...document.querySelectorAll("#codeSlots span")];
 const mapper = new GazeMapper();
 mapper.headComp = settings.headComp;
 let landmarker = null;
-let mode = "track"; // track | tune | test
+let mode = "track"; // track | calib | test
 let running = false;
 
 const code = [];
@@ -76,25 +76,18 @@ let eyesClosed = false;
 let faceAbsentSince = null; // when the face was first lost, for auto-recenter
 const AUTO_RECENTER_MS = 3000; // absence past this = a transfer → recenter
 
-let tuneCapture = null; // {active, frames: []}
-let calibCapture = null; // {active, frames: []} for full calibration
+let calibCapture = null; // {active, frames: []} for calibration capture
 let testResolver = null;
 
 const DIGIT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight"];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fmt = (v) => (v >= 0 ? "+" : "") + v.toFixed(2); // signed 2-dp, for diagnostics
 
-// Implicit calibration: labeled samples are collected in the observer frame the
-// classifier works in. In self (mirror) mode the reported/committed digit is
-// the user's own — e.g. their "4" is the observer's "5" — so convert back
-// through MIRROR_MAP before using DIGIT_ANGLE. Partner/rear mode is already
-// observer-frame, so this is a no-op there.
+// Calibration is captured in the observer frame the classifier works in. In
+// self (mirror) mode the digit the person sees is their own — e.g. their "4"
+// is the observer's "5" — so convert back through MIRROR_MAP. Partner/rear mode
+// is already observer-frame, so this is a no-op there.
 const observerDigit = (userDigit) => (settings.mirror ? MIRROR_MAP[userDigit] : userDigit);
-// Buffer of {d, rx, ry} for the digits of the in-progress code, and the raw
-// vector captured at the last commit (used by the accuracy test). A code that
-// resolves to a real word confirms its digits were right → free calibration.
-let pendingSamples = [];
-let lastCommitVec = null;
 
 function setStatus(text, kind = "ok") {
   statusEl.textContent = text;
@@ -256,12 +249,6 @@ function processFrame(frame, now) {
     if (mode === "track") handleBlinkGesture(dur);
   }
 
-  if (mode === "tune") {
-    if (tuneCapture?.active && frame.blink < 0.3) tuneCapture.frames.push(frame);
-    updateStatus();
-    return;
-  }
-
   lastResult = mapper.classify(frame, settings.reach, now);
   // Self mode: report digits in the user's own frame (4 = their right),
   // the mirror image of the observer-view eyes.svg convention.
@@ -306,8 +293,8 @@ function updateStatus() {
   if (!lastFrame) return setStatus("No face in view", "warn");
   if (eyesClosed) return setStatus("Eyes closed…", "ok");
   if (lastFrame.turn > 0.4) return setStatus("Turn to face the camera", "warn");
-  if (mode === "tune") return setStatus("Fine-tuning…", "active");
   if (mode === "calib") return setStatus("Calibrating…", "active");
+  if (!mapper.hasModel) return setStatus("Calibrate to begin", "warn");
   if (!mapper.stable) return setStatus("Finding their center…", "active");
   if (!lastResult) return setStatus("Tracking…", "ok");
   const g = lastResult.cls;
@@ -324,12 +311,7 @@ function commitDigit(d) {
   armed = false;
   speech.beep(880, 0.08);
   flashDigit(d);
-  mapper.saveGains(); // a deliberate selection is a good moment to persist the learned range
-  // Uncorrected gaze vector at the moment of commit — the raw input implicit
-  // calibration learns from, in the observer frame.
-  const vec = lastResult && lastResult.rx !== undefined ? { rx: lastResult.rx, ry: lastResult.ry } : null;
   if (testResolver) {
-    lastCommitVec = vec;
     const r = testResolver;
     testResolver = null;
     r(d);
@@ -337,7 +319,6 @@ function commitDigit(d) {
   }
   if (mode !== "track") return;
   code.push(d);
-  if (vec) pendingSamples.push({ d, rx: vec.rx, ry: vec.ry });
   renderSlots();
   if (settings.speakDigits && code.length < 4) speech.speak(DIGIT_WORDS[+d]);
   if (code.length === 4) finishWord();
@@ -360,17 +341,9 @@ function renderSlots() {
 async function finishWord() {
   const key = code.join("");
   const word = words[key];
-  const samples = pendingSamples.slice();
   code.length = 0;
-  pendingSamples = [];
   setTimeout(renderSlots, 900);
   if (word) {
-    // A valid word means the four digits were almost certainly correct (a
-    // wrong glance usually yields no word), so use them as ground-truth
-    // samples for the implicit affine calibration. Skipped once a full
-    // prototype model exists — the explicit calibration owns the mapping then,
-    // and we keep it frozen rather than letting it drift during use.
-    if (!mapper.hasModel) for (const s of samples) mapper.addSample(observerDigit(s.d), s.rx, s.ry);
     lastWord = word;
     output.textContent = word;
     addHistory(key, word);
@@ -389,7 +362,6 @@ function handleBlinkGesture(dur) {
   if (dur >= 2500) {
     if (code.length) {
       code.length = 0;
-      pendingSamples = [];
       renderSlots();
       speech.buzz();
       speech.speak("Cleared");
@@ -402,7 +374,6 @@ function handleBlinkGesture(dur) {
 function backspace() {
   if (!code.length) return;
   code.pop();
-  pendingSamples.pop();
   renderSlots();
   speech.beep(330, 0.12);
   speech.speak("Deleted");
@@ -472,7 +443,6 @@ function drawOverlay(frame) {
   if (settings.diag && lastResult) {
     const lines = [
       `x ${lastResult.x >= 0 ? "+" : ""}${lastResult.x.toFixed(2)}  y ${lastResult.y >= 0 ? "+" : ""}${lastResult.y.toFixed(2)}  m ${lastResult.m.toFixed(2)}${lastResult.gated ? "  blink" : ""}`,
-      `gain x ${lastResult.gains.x.toFixed(2)}  up ${lastResult.gains.up.toFixed(2)}  dn ${lastResult.gains.dn.toFixed(2)}`,
       `ctr ${lastResult.center.x >= 0 ? "+" : ""}${lastResult.center.x.toFixed(2)} ${lastResult.center.y >= 0 ? "+" : ""}${lastResult.center.y.toFixed(2)}  ${lastResult.stable ? "locked" : "locking…"}`,
       // Head pose: Δ is the deviation from resting posture that gets compensated.
       `head yaw ${fmt(frame.headYaw)} pit ${fmt(frame.headPitch)}  Δ ${fmt(frame.headYaw - lastResult.head.yaw)} ${fmt(frame.headPitch - lastResult.head.pitch)}${settings.headComp ? "" : "  off"}`,
@@ -510,109 +480,6 @@ function drawOverlay(frame) {
   octx.arc(cx, cy, Math.max(3.5, R * 0.05), 0, 2 * Math.PI);
   octx.fillStyle = armed ? "#35d07f" : "rgba(255,255,255,0.4)";
   octx.fill();
-}
-
-// ---------------------------------------------------------------------------
-// Optional fine-tune (5 poses, ~15 s, saved on this device)
-
-const TUNE_STEPS = [
-  { k: "C", label: "●", prompt: "Look straight at the camera" },
-  { k: "4", label: "4", prompt: "Look toward four" },
-  { k: "5", label: "5", prompt: "Look toward five" },
-  { k: "1", label: "1", prompt: "Look up, toward one" },
-  { k: "7", label: "7", prompt: "Look down, toward seven" },
-];
-
-let tuneAborted = false;
-
-async function runTune() {
-  const dialog = $("tuneDialog");
-  mode = "tune";
-  tuneAborted = false;
-  $("tuneIntro").hidden = false;
-  $("tuneStep").hidden = true;
-  $("tuneResult").hidden = true;
-  $("tuneStart").hidden = false;
-  if (!dialog.open) dialog.showModal();
-
-  await new Promise((resolve) => {
-    $("tuneStart").onclick = resolve;
-    $("tuneCancel").onclick = () => { tuneAborted = true; resolve(); };
-  });
-  if (tuneAborted) return endTune(dialog);
-
-  $("tuneIntro").hidden = true;
-  $("tuneStep").hidden = false;
-  $("tuneStart").hidden = true;
-  const progress = $("tuneProgress");
-
-  const byPose = {};
-  for (let i = 0; i < TUNE_STEPS.length && !tuneAborted; i++) {
-    const step = TUNE_STEPS[i];
-    progress.value = i;
-    let ok = false;
-    for (let attempt = 0; attempt < 3 && !ok && !tuneAborted; attempt++) {
-      $("tuneBig").textContent = step.label;
-      $("tuneText").textContent = step.prompt + (attempt ? " — once more, hold steady" : "");
-      await speech.speak(step.prompt + (attempt ? ". Once more." : ""));
-      await sleep(400);
-      if (tuneAborted) break;
-      tuneCapture = { active: true, frames: [] };
-      $("tuneBig").classList.add("capturing");
-      await sleep(1500);
-      tuneCapture.active = false;
-      $("tuneBig").classList.remove("capturing");
-      if (tuneCapture.frames.length >= 5) {
-        byPose[step.k] = tuneCapture.frames;
-        speech.beep(990, 0.07);
-        ok = true;
-      } else {
-        speech.buzz();
-      }
-    }
-    if (!ok && !tuneAborted) {
-      $("tuneResult").textContent =
-        "Couldn't see the eyes well enough. Check lighting and distance, then try again.";
-      $("tuneResult").hidden = false;
-      $("tuneStep").hidden = true;
-      await speech.speak("Tuning failed. Check lighting and try again.");
-      return endTune(dialog);
-    }
-  }
-  tuneCapture = null;
-  if (tuneAborted) return endTune(dialog);
-
-  progress.value = TUNE_STEPS.length;
-  const params = tuneFromSamples(byPose);
-  $("tuneStep").hidden = true;
-  $("tuneResult").hidden = false;
-  if (params) {
-    mapper.saveTune(params);
-    $("tuneResult").textContent = "Tuned! This is remembered on this device.";
-    speech.chime();
-    await speech.speak("Tuning complete.");
-  } else {
-    $("tuneResult").textContent =
-      "The eye movements were too small to measure — tuning was not applied. The default mapping is still active.";
-    await speech.speak("Tuning not applied.");
-  }
-  updateTuneState();
-  $("tuneCancel").textContent = "Done";
-  await new Promise((resolve) => ($("tuneCancel").onclick = resolve));
-  endTune(dialog);
-}
-
-function endTune(dialog) {
-  tuneCapture = null;
-  $("tuneCancel").textContent = "Cancel";
-  dialog.close();
-  mode = "track";
-  resetDwell();
-}
-
-function updateTuneState() {
-  $("tuneState").textContent = mapper.tuned ? "Tuned ✓" : "";
-  $("tuneResetBtn").hidden = !mapper.tuned;
 }
 
 function resetDwell() {
@@ -755,12 +622,6 @@ async function testRound() {
     await speech.speak(DIGIT_WORDS[+t]);
     const got = await captureCommit();
     done++;
-    // Prompt is ground truth. Feed the implicit calibrator only when there's
-    // no explicit model (with a model the mapping stays frozen during use).
-    if (!mapper.hasModel && got !== null && lastCommitVec) {
-      mapper.addSample(observerDigit(t), lastCommitVec.rx, lastCommitVec.ry);
-    }
-    lastCommitVec = null;
     if (got === t) { hits++; speech.beep(990, 0.1); } else speech.buzz();
     await sleep(500);
   }
@@ -913,16 +774,6 @@ function initSettingsUI() {
   });
   updateCalibState();
 
-  $("tuneBtn").addEventListener("click", () => {
-    $("settingsDialog").close();
-    runTune();
-  });
-  $("tuneResetBtn").addEventListener("click", () => {
-    mapper.resetTune();
-    updateTuneState();
-  });
-  updateTuneState();
-
   $("settingsBtn").addEventListener("click", () => $("settingsDialog").showModal());
   $("settingsClose").addEventListener("click", () => $("settingsDialog").close());
 }
@@ -955,7 +806,6 @@ $("speakBtn").addEventListener("click", () => {
 $("backspaceBtn").addEventListener("click", backspace);
 $("clearBtn").addEventListener("click", () => {
   code.length = 0;
-  pendingSamples = [];
   renderSlots();
 });
 $("recenterBtn").addEventListener("click", () => recenter(false));
@@ -1002,6 +852,11 @@ $("startBtn").addEventListener("click", async () => {
     requestWakeLock();
     scheduleNext();
     updateStatus();
+    // Calibration is required for the new intended use (a mounted phone, the
+    // person communicating independently). On first run there's no model yet,
+    // so go straight into calibration — the person is already in front of the
+    // camera, which is exactly when to do it.
+    if (!mapper.hasModel) runCalibrate();
   } catch (err) {
     console.error(err);
     setStatus("Could not start: " + err.message, "warn");

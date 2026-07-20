@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       name="description"
-      content="Eyebliss reads bliss board eye directions with the camera — entirely on this device — and speaks the words aloud. No setup, no calibration."
+      content="Eyebliss reads bliss board eye directions with the camera, entirely on this device, and speaks the words aloud. Calibrate once per person, then hands-free — no partner needed to read their eyes."
     />
     <meta name="theme-color" content="#0b0f1c" />
     <link rel="manifest" href="manifest.json" />
@@ -30,15 +30,16 @@
           <img src="images/icon.svg" alt="" width="72" height="72" />
           <h1>Eyebliss</h1>
           <p class="tagline">
-            Point the camera at the bliss board user. Eyebliss reads their eye
-            direction and speaks the words — no typing, no setup.
+            Mount the phone facing the person and calibrate once. Eyebliss then
+            reads their eye direction and speaks the words — hands-free, with no
+            partner needed to read their eyes.
           </p>
         </div>
 
         <div class="card steps">
-          <div><b>1.</b> They look toward a digit and hold</div>
-          <div><b>2.</b> Beep — digit entered, eyes back to center</div>
-          <div><b>3.</b> Four digits and the word is spoken aloud</div>
+          <div><b>1.</b> Mount the phone facing them and calibrate once (~20 s)</div>
+          <div><b>2.</b> They look toward a digit and hold — a beep enters it</div>
+          <div><b>3.</b> Four digits make a code; the word is spoken aloud</div>
         </div>
 
         <div class="card privacy">
@@ -95,32 +96,6 @@
           <ol id="list"></ol>
         </section>
       </section>
-
-      <dialog id="tuneDialog">
-        <h2>Fine-tune <small>(optional)</small></h2>
-        <div id="tuneIntro">
-          <p>
-            Eyebliss works with no setup, but a 15-second tune can sharpen
-            accuracy for one person. It's remembered on this device — do it
-            once, not every time.
-          </p>
-          <ul>
-            <li>Voice prompts will name five gaze positions.</li>
-            <li>They hold each gaze until the beep.</li>
-            <li>Head still — eyes only.</li>
-          </ul>
-        </div>
-        <div id="tuneStep" hidden>
-          <div id="tuneBig">●</div>
-          <p id="tuneText"></p>
-          <progress id="tuneProgress" max="5" value="0"></progress>
-        </div>
-        <p id="tuneResult" hidden></p>
-        <div class="row">
-          <button id="tuneCancel">Cancel</button>
-          <button id="tuneStart" class="primary">Start</button>
-        </div>
-      </dialog>
 
       <dialog id="calibDialog">
         <h2>Calibrate <small>(one time)</small></h2>
@@ -185,20 +160,16 @@
           Speech rate:
           <input type="range" id="rateRange" min="0.5" max="1.5" step="0.1" />
         </label>
-        <div class="setting tuneRow">
+        <div class="setting btnRow">
           <button id="calibBtn">Calibrate for this person…</button>
           <button id="calibResetBtn" hidden>Remove calibration</button>
           <span id="calibState"></span>
         </div>
         <small class="settingHint">
-          A one-time, ~20-second calibration. Needed for reliable use — do it once
-          per person with the phone mounted where it will stay.
+          Required for reliable use. Do it once per person with the phone mounted
+          where it will stay; redo it if the phone is remounted. Removing it stops
+          tracking until you calibrate again.
         </small>
-        <div class="setting tuneRow">
-          <button id="tuneBtn">Fine-tune for this person…</button>
-          <button id="tuneResetBtn" hidden>Remove tuning</button>
-          <span id="tuneState"></span>
-        </div>
         <div class="row">
           <button id="settingsClose" class="primary">Close</button>
         </div>

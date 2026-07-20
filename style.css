@@ -381,7 +381,6 @@ dialog .row {
   margin-top: 1rem;
 }
 
-#tuneBig,
 #calibBig {
   font-size: 5rem;
   font-weight: 800;
@@ -390,12 +389,10 @@ dialog .row {
   transition: color 150ms;
 }
 
-#tuneBig.capturing,
 #calibBig.capturing {
   color: var(--accent);
 }
 
-#tuneStep p,
 #calibStep p {
   text-align: center;
   min-height: 1.4em;
@@ -439,14 +436,13 @@ progress {
   gap: 0.5rem;
 }
 
-.tuneRow {
+.btnRow {
   display: flex;
   align-items: center;
   gap: 0.6rem;
   flex-wrap: wrap;
 }
 
-#tuneState,
 #calibState {
   color: var(--ok);
   font-size: 0.9rem;
