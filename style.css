@@ -302,21 +302,6 @@ button:disabled {
   white-space: nowrap;
 }
 
-.manualRow {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 0.6rem;
-  color: var(--muted);
-  margin: 0.7rem 0;
-  font-size: 0.95rem;
-}
-
-.manualRow input {
-  width: 6em;
-  text-align: center;
-}
-
 #historyCard h2 {
   margin: 0 0 0.4rem;
   font-size: 1rem;

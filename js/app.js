@@ -779,35 +779,12 @@ function initSettingsUI() {
 }
 
 // ---------------------------------------------------------------------------
-// Manual fallback input
-
-$("numBox").addEventListener("input", (e) => {
-  const number = e.target.value;
-  const word = words[number];
-  if (word) {
-    lastWord = word;
-    output.textContent = word;
-    addHistory(number, word);
-    speech.speak(word);
-    e.target.value = "";
-  } else if (number.length === 4) {
-    output.textContent = "I couldn't find that word.";
-  } else if (number.length > 4) {
-    e.target.value = number.slice(4);
-  }
-});
-
-// ---------------------------------------------------------------------------
 // Main controls
 
 $("speakBtn").addEventListener("click", () => {
   if (lastWord) speech.speak(lastWord);
 });
 $("backspaceBtn").addEventListener("click", backspace);
-$("clearBtn").addEventListener("click", () => {
-  code.length = 0;
-  renderSlots();
-});
 $("recenterBtn").addEventListener("click", () => recenter(false));
 $("testBtn").addEventListener("click", () => runTest());
 

@@ -73,22 +73,9 @@
 
         <div class="controls">
           <button id="speakBtn" title="Speak the last word again">🔊 Speak</button>
-          <button id="backspaceBtn" title="Remove last digit (or they blink ~1 s)">⌫ Undo</button>
-          <button id="clearBtn" title="Clear the code (or they blink ~3 s)">Clear</button>
+          <button id="backspaceBtn" title="Remove last digit (they blink ~1 s; a ~3 s blink clears all)">⌫ Undo</button>
           <button id="recenterBtn" title="Re-find their resting gaze after they or the phone move">🎯 Recenter</button>
           <button id="testBtn" title="Measure gaze accuracy">✓ Test</button>
-        </div>
-
-        <div class="manualRow">
-          <label for="numBox">Type a code:</label>
-          <input
-            type="number"
-            id="numBox"
-            min="0"
-            max="2330"
-            placeholder="0002"
-            autocomplete="off"
-          />
         </div>
 
         <section id="historyCard" class="card" hidden>
