@@ -75,6 +75,9 @@ let blinkStart = null;
 let eyesClosed = false;
 let faceAbsentSince = null; // when the face was first lost, for auto-recenter
 const AUTO_RECENTER_MS = 3000; // absence past this = a transfer → recenter
+let lastDownGazeT = -Infinity; // last time the gaze was clearly heading down
+const DOWN_GAZE_GUARD = 0.35; // classified down-ness above this = a real downward glance
+const DOWN_GAZE_WINDOW_MS = 1500; // a closure this soon after looking down isn't a blink gesture
 
 let calibCapture = null; // {active, frames: []} for calibration capture
 let testResolver = null;
@@ -246,10 +249,19 @@ function processFrame(frame, now) {
     const dur = now - (blinkStart || now);
     blinkStart = null;
     if (dur > 400) candidateStart = now; // long blink pauses dwell
-    if (mode === "track") handleBlinkGesture(dur);
+    // Don't let a downward glance fire an Undo/Clear: if the gaze was heading
+    // down just before the lids closed, the closure is part of that glance
+    // (aiming at 7), not a blink gesture.
+    const wasLookingDown = now - lastDownGazeT < DOWN_GAZE_WINDOW_MS;
+    if (mode === "track" && !wasLookingDown) handleBlinkGesture(dur);
   }
 
   lastResult = mapper.classify(frame, settings.reach, now);
+  // Remember when the gaze was genuinely heading down. A downward glance (aiming
+  // at a bottom-row digit, especially 7) lowers the eyelids, and the blink gate
+  // blanks it to "?" before the eyes-closed threshold trips — so capture the
+  // down-ness here, while it's still visible, for the gesture guard below.
+  if (!lastResult.gated && lastResult.y > DOWN_GAZE_GUARD) lastDownGazeT = now;
   // Self mode: report digits in the user's own frame (4 = their right),
   // the mirror image of the observer-view eyes.svg convention.
   if (settings.mirror) lastResult.cls = MIRROR_MAP[lastResult.cls];
