@@ -154,6 +154,11 @@ export const MIRROR_MAP = { 0: "3", 1: "2", 2: "1", 3: "0", 4: "5", 5: "4", 6: "
 const TUNE_KEY = "eyebliss.tune.v2";
 const GAINS_KEY = "eyebliss.gains.v1";
 const CALIB_KEY = "eyebliss.calib.v1";
+const MODEL_KEY = "eyebliss.model.v1";
+
+// The nine board digits, observer-frame (the frame the classifier works in).
+const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+const ZERO_VEC = { x: 0, y: 0, m: 0, rx: 0, ry: 0 };
 
 // Implicit calibration: a ridge-regularized affine map (2x2 + offset) applied
 // to the normalized gaze vector, learned from moments where we actually know
@@ -294,6 +299,15 @@ export const BLINK_GATE = 0.35;
 const HEAD_K = { x: 0.5, y: -0.5 }; // gxc = gx + K.x·Δyaw,  gyc = gy + K.y·Δpitch
 const HEAD_TAU_MS = 3000; // resting head-pose baseline time constant
 
+// Light temporal smoothing of the classified gaze. Per-frame iris-landmark
+// jitter is ~a pixel; where prototype cells are small and close (the top row
+// packs four digits into 90°, and its corners are diagonal), that jitter flips
+// the nearest-prototype decision between neighbours. Averaging over a few
+// frames settles the point inside one cell. Kept short so it costs little
+// latency against the 700 ms dwell, and it snaps rather than smooths after a
+// long gap or a recenter.
+const SMOOTH_TAU_MS = 120;
+
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 // Debug switch (?nolock): disables the median center lock so automated tests
@@ -308,9 +322,25 @@ export class GazeMapper {
     this.c = { x: this.p.cx, y: this.p.cy };
     this.g = { ...GAIN_INIT, ...(this.loadGains() || {}) };
     this.calib = new Calibrator();
+    // Per-person prototype model (one-time calibration). When present it fully
+    // replaces the sector heuristic: each digit has a learned gaze point, so
+    // there is no assumption of radial symmetry and no auto-gain guessing.
+    // Stored as offsets from the calibration center in head-corrected gaze
+    // space, so re-anchoring the live center (a recenter after the person is
+    // repositioned) shifts the whole template with them without a recalibrate.
+    this.model = null;
+    try {
+      const s = JSON.parse(localStorage.getItem(MODEL_KEY) || "null");
+      if (s && s.protos && s.scale) this.model = s;
+    } catch {
+      /* ignore corrupt model */
+    }
     // Slow-tracking resting head pose; compensation subtracts deviations from it.
     this.head = { yaw: 0, pitch: 0, init: false };
     this.headComp = true;
+    // Smoothed gaze for the calibrated classifier (see SMOOTH_TAU_MS).
+    this.sg = { x: 0, y: 0 };
+    this.smoothInit = false;
     this.lastT = null;
     // Median-based center lock. The resting gaze can be strongly biased
     // relative to the camera (e.g. a laptop webcam above the screen reads
@@ -322,6 +352,49 @@ export class GazeMapper {
     this.lastLockT = 0;
     this.lockUpdates = 0;
     this.stable = NOLOCK;
+    // A calibrated model ships its own center; treat it as already locked so
+    // classification is live immediately (a recenter reopens the lock later).
+    if (this.model) {
+      this.c = { ...this.model.center };
+      this.stable = true;
+    }
+  }
+
+  get hasModel() {
+    return !!this.model;
+  }
+
+  // Build the per-person model from calibration captures: byPos maps each of
+  // "C" and observer-frame "0".."8" to an array of {gx,gy} head-corrected gaze
+  // samples. Returns false if any pose is missing or the eye movement was too
+  // small to be usable. Establishes the center and marks the mapper locked.
+  setModel(byPos) {
+    const med = (arr, k) => {
+      const s = arr.map((f) => f[k]).sort((a, b) => a - b);
+      return s[s.length >> 1];
+    };
+    const need = ["C", ...DIGITS];
+    for (const k of need) if (!byPos[k] || byPos[k].length < 5) return false;
+    const cx = med(byPos.C, "gx");
+    const cy = med(byPos.C, "gy");
+    const protos = {};
+    for (const d of DIGITS) {
+      protos[d] = { x: med(byPos[d], "gx") - cx, y: med(byPos[d], "gy") - cy };
+    }
+    const mags = DIGITS.map((d) => Math.hypot(protos[d].x, protos[d].y)).sort((a, b) => a - b);
+    const scale = mags[mags.length >> 1] || 0;
+    if (scale < 0.05) return false; // barely moved — unusable calibration
+    this.model = { protos, scale, center: { x: cx, y: cy } };
+    this.c = { x: cx, y: cy };
+    this.stable = true;
+    localStorage.setItem(MODEL_KEY, JSON.stringify(this.model));
+    return true;
+  }
+
+  removeModel() {
+    this.model = null;
+    localStorage.removeItem(MODEL_KEY);
+    this.resetCenterLock();
   }
 
   resetCenterLock() {
@@ -329,13 +402,20 @@ export class GazeMapper {
     this.lockUpdates = 0;
     this.stable = NOLOCK;
     this.head.init = false; // new camera/posture → re-learn resting head pose
+    this.smoothInit = false; // let the gaze smoother snap to the new pose
   }
 
-  _centerLock(frame, now) {
-    if (NOLOCK) return;
+  _centerLock(gx, gy, now) {
+    // Once locked, hold the center still until an explicit recenter. Chasing
+    // the running median forever let the "center" creep toward whatever digits
+    // were being used — entering a code parks the gaze off-center for most of
+    // the 15 s window, so the median absorbed it and biased every later
+    // reading. That creep is the main reason accuracy rotted the longer a
+    // session ran; freezing on lock stops it. A recenter reopens the lock.
+    if (NOLOCK || this.stable) return;
     if (now - this.lastHistT >= 150) {
       this.lastHistT = now;
-      this.hist.push({ t: now, gx: frame.gx, gy: frame.gy });
+      this.hist.push({ t: now, gx, gy });
       while (this.hist.length && this.hist[0].t < now - 15000) this.hist.shift();
     }
     if (now - this.lastLockT >= 1000 && this.hist.length >= 10) {
@@ -344,22 +424,29 @@ export class GazeMapper {
         const a = this.hist.map((h) => h[k]).sort((x, y) => x - y);
         return a[a.length >> 1];
       };
-      const step = (v) => clamp(v * 0.3, -0.2, 0.2);
-      const sx = step(med("gx") - this.c.x);
-      const sy = step(med("gy") - this.c.y);
-      this.c.x = clamp(this.c.x + sx, -1.2, 1.2);
-      this.c.y = clamp(this.c.y + sy, -1.2, 1.2);
-      const mag = Math.hypot(sx, sy);
-      if (mag > 0.15) {
-        // Center moved a lot (camera bump, new person): pause digit entry
-        // until the estimate settles again, and drop the older half of the
-        // history so the new resting gaze takes over quickly.
+      // Residual = how far the current center still is from where the gaze
+      // actually rests. Lock/unlock decisions key off the *residual*, not the
+      // step size: a step is a fixed fraction of the residual, so "small step"
+      // could still mean a big remaining error — which used to let the lock
+      // declare itself settled ~0.1 short of the true center, biasing every
+      // reading. Step at a higher gain so it converges in a few seconds, and
+      // only call it stable once the residual is genuinely small.
+      const rx = med("gx") - this.c.x;
+      const ry = med("gy") - this.c.y;
+      const residual = Math.hypot(rx, ry);
+      this.c.x = clamp(this.c.x + clamp(rx * 0.5, -0.25, 0.25), -1.2, 1.2);
+      this.c.y = clamp(this.c.y + clamp(ry * 0.5, -0.25, 0.25), -1.2, 1.2);
+      if (residual > 0.3) {
+        // Resting gaze is far from the current estimate (new person/posture
+        // mid-settle): drop the older half of the history so it re-anchors fast.
         this.stable = false;
         this.lockUpdates = 0;
         this.hist = this.hist.slice(-Math.ceil(this.hist.length / 2));
-      } else if (mag < 0.08) {
+      } else if (residual < 0.05) {
         this.lockUpdates++;
         if (this.lockUpdates >= 2) this.stable = true;
+      } else {
+        this.lockUpdates = 0; // still converging — don't count toward stable
       }
     }
   }
@@ -407,14 +494,15 @@ export class GazeMapper {
     localStorage.setItem(GAINS_KEY, JSON.stringify(this.g));
   }
 
-  // Normalized gaze vector: x,y in units of "reach", y > 0 = down.
-  // Also adapts the auto-gains (attack instantly, decay slowly).
-  vector(frame, now = performance.now()) {
+  // Shared per-frame front-end: advances dt and the resting head-pose baseline,
+  // and returns the head-motion-compensated gaze (gx, gy). Everything
+  // downstream — center lock, heuristic vector, prototype model — works from
+  // this corrected gaze, so head compensation is applied exactly once.
+  _advance(frame, now) {
     const dt = this.lastT === null ? 0 : Math.min(now - this.lastT, 1000);
     this.lastT = now;
-
-    // Head-motion compensation (see HEAD_K). The baseline follows resting pose
-    // slowly, so only genuine head movement produces a nonzero deviation.
+    // The baseline follows resting pose slowly, so only genuine head movement
+    // produces a nonzero deviation (see HEAD_K).
     if (!this.head.init) {
       this.head.yaw = frame.headYaw;
       this.head.pitch = frame.headPitch;
@@ -426,30 +514,63 @@ export class GazeMapper {
     }
     const gx = this.headComp ? frame.gx + HEAD_K.x * (frame.headYaw - this.head.yaw) : frame.gx;
     const gy = this.headComp ? frame.gy + HEAD_K.y * (frame.headPitch - this.head.pitch) : frame.gy;
+    return { dt, gx, gy };
+  }
 
+  // Head-corrected gaze for calibration capture (updates the head baseline like
+  // a live frame, but does not touch the center lock or classify).
+  correctedGaze(frame, now = performance.now()) {
+    const { gx, gy } = this._advance(frame, now);
+    return { gx, gy };
+  }
+
+  // Heuristic (uncalibrated) normalized vector: x,y in units of "reach",
+  // y > 0 = down. Adapts the auto-gains (attack instantly, decay slowly).
+  _heuristicVector(gx, gy, dt) {
     const x0 = (gx - this.c.x) / this.p.sx;
     const y0raw = gy - this.c.y;
     const y0 = y0raw / (y0raw < 0 ? this.p.syUp : this.p.syDn);
-    // Attack always (a bigger glance instantly widens the known range), but let
-    // the range decay back only while the center is still settling. Once
-    // locked, the learned reach holds steady so the mapping stops drifting
-    // under the user — a stationary target is one they can learn to hit. A
-    // posture change re-opens the lock (stable → false), which resumes decay.
-    const decay = this.stable ? 1 : Math.exp(-dt / GAIN_TAU_MS);
+    // Auto-gain: attack instantly to fit a bigger glance, then decay slowly so
+    // the range keeps tracking the person's actual deflection. (Freezing only
+    // the decay, as before, turned it into a one-way ratchet — a stray large
+    // frame raised the gain for good and the required eye travel kept growing.)
+    const decay = Math.exp(-dt / GAIN_TAU_MS);
     this.g.x = clamp(Math.max(Math.abs(x0), this.g.x * decay), GAIN_MIN.x, GAIN_MAX.x);
     if (y0 < 0) {
       this.g.up = clamp(Math.max(-y0, this.g.up * decay), GAIN_MIN.up, GAIN_MAX.up);
     } else {
       this.g.dn = clamp(Math.max(y0, this.g.dn * decay), GAIN_MIN.dn, GAIN_MAX.dn);
     }
-
-    // Uncorrected normalized vector (rx, ry): this is what implicit
-    // calibration learns from. The corrected vector (x, y) is what drives
-    // classification.
     const rx = x0 / this.g.x;
     const ry = y0 / (y0 < 0 ? this.g.up : this.g.dn);
     const c = this.calib.apply(rx, ry);
     return { x: c.x, y: c.y, m: Math.hypot(c.x, c.y), rx, ry };
+  }
+
+  // Calibrated classification: nearest learned prototype in head-corrected gaze
+  // space, re-anchored to the live center. reach tunes how "sticky" rest is.
+  _classifyModel(gx, gy, reach) {
+    const vx = gx - this.c.x;
+    const vy = gy - this.c.y;
+    const scale = this.model.scale || 1;
+    const v = { x: vx / scale, y: vy / scale, m: Math.hypot(vx, vy) / scale, rx: vx, ry: vy };
+    let best = null, bestD = Infinity, second = Infinity;
+    for (const d of DIGITS) {
+      const p = this.model.protos[d];
+      const dist = Math.hypot(vx - p.x, vy - p.y);
+      if (dist < bestD) { second = bestD; bestD = dist; best = d; }
+      else if (dist < second) second = dist;
+    }
+    // Distance to rest (the calibration center is the origin here), biased by
+    // the reach slider: a larger "eye travel needed" makes rest win more often,
+    // so small drifts stay at center instead of registering a digit.
+    const dC = v.m * scale * (0.6 / reach);
+    if (dC <= bestD) return this._result("C", v);
+    // Refuse to guess when two digits are almost equally close, or when the
+    // gaze lands far outside every learned cluster (e.g. a large head move).
+    if ((second - bestD) / scale < 0.12) return this._result("?", v);
+    if (bestD / scale > 1.6) return this._result("?", v);
+    return this._result(best, v);
   }
 
   // Feed a labeled example: the person was looking toward observer-frame
@@ -472,19 +593,31 @@ export class GazeMapper {
   // reach = how far (0..1 of the person's own deflection) the gaze must
   // travel to count as a digit. Below reach*0.62 counts as center/rest.
   classify(frame, reach = 0.6, now = performance.now()) {
-    if (frame.blink > BLINK_GATE) {
-      return this._result("?", { x: 0, y: 0, m: 0, rx: 0, ry: 0 }, true);
+    if (frame.blink > BLINK_GATE) return this._result("?", ZERO_VEC, true);
+    const { dt, gx, gy } = this._advance(frame, now);
+    this._centerLock(gx, gy, now);
+    if (this.model) {
+      // Smooth the gaze a little before classifying (raw gaze still drives the
+      // center lock). Snaps on the first frame or after a long gap so it never
+      // lags across a recenter.
+      const a = this.smoothInit ? 1 - Math.exp(-dt / SMOOTH_TAU_MS) : 1;
+      this.smoothInit = true;
+      this.sg.x += a * (gx - this.sg.x);
+      this.sg.y += a * (gy - this.sg.y);
+      return this._classifyModel(this.sg.x, this.sg.y, reach);
     }
-    this._centerLock(frame, now);
-    const v = this.vector(frame, now);
+
+    const v = this._heuristicVector(gx, gy, dt);
     const { x, y, m } = v;
     if (m < reach * 0.62) {
-      // Near rest: let the center baseline also drift smoothly toward the
-      // current gaze for fine correction between median-lock updates.
-      this.c.x += 0.01 * (frame.gx - this.c.x);
-      this.c.y += 0.01 * (frame.gy - this.c.y);
-      this.c.x = clamp(this.c.x, -1.2, 1.2);
-      this.c.y = clamp(this.c.y, -1.2, 1.2);
+      // While still settling, let the center drift smoothly toward the current
+      // gaze for fine correction between median-lock updates. Once locked the
+      // center is frozen (see _centerLock), so this stops too — otherwise it
+      // would be another slow path for the center to creep.
+      if (!this.stable) {
+        this.c.x = clamp(this.c.x + 0.01 * (gx - this.c.x), -1.2, 1.2);
+        this.c.y = clamp(this.c.y + 0.01 * (gy - this.c.y), -1.2, 1.2);
+      }
       return this._result("C", v);
     }
     if (m < reach) return this._result("?", v);

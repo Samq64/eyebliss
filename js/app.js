@@ -2,8 +2,16 @@ import words from "./words.js";
 import { createLandmarker, extractFrame, GazeMapper, tuneFromSamples, MIRROR_MAP, DIGIT_ANGLE } from "./gaze.js";
 import * as speech from "./speech.js";
 
-if ("serviceWorker" in navigator) {
+// Register the PWA service worker — except on localhost. Its cache-first
+// strategy would otherwise serve stale files during local development,
+// including a phone reaching the dev server over USB port-forwarding (which
+// also sees the origin as localhost). Any SW left over from earlier is
+// unregistered so it can't keep serving the cache.
+const isLocalhost = ["localhost", "127.0.0.1", "::1"].includes(location.hostname);
+if ("serviceWorker" in navigator && !isLocalhost) {
   navigator.serviceWorker.register("./sw.js");
+} else if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister()));
 }
 localStorage.removeItem("eyebliss.calibration.v1"); // from a previous design
 
@@ -65,8 +73,11 @@ let lastFrame = null;
 let lastResult = null; // {cls, x, y, m}
 let blinkStart = null;
 let eyesClosed = false;
+let faceAbsentSince = null; // when the face was first lost, for auto-recenter
+const AUTO_RECENTER_MS = 3000; // absence past this = a transfer → recenter
 
 let tuneCapture = null; // {active, frames: []}
+let calibCapture = null; // {active, frames: []} for full calibration
 let testResolver = null;
 
 const DIGIT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight"];
@@ -195,11 +206,35 @@ function onFrame() {
 
 function processFrame(frame, now) {
   if (!frame) {
+    if (faceAbsentSince === null) faceAbsentSince = now;
     lastResult = null;
     // Cancel any in-progress blink gesture — losing the face mid-blink must
     // not register as a long blink when tracking resumes.
     eyesClosed = false;
     blinkStart = null;
+    updateStatus();
+    return;
+  }
+  // Face just came back. A long absence means the person was away — most
+  // likely lifted out and helped back into the chair — so their resting pose
+  // has shifted; auto-recenter so calibration stays valid without anyone
+  // touching the phone. A brief flicker (turning to talk) is ignored.
+  if (faceAbsentSince !== null) {
+    const gone = now - faceAbsentSince;
+    faceAbsentSince = null;
+    if (gone > AUTO_RECENTER_MS && mode === "track") recenter(true);
+  }
+
+  if (mode === "calib") {
+    // Capture head-corrected gaze. Gate on eye *openness*, not the blink
+    // blendshape: looking down — especially on a laptop, where the camera sits
+    // above the eyeline — lowers the lids and reads as a blink, which would
+    // reject every down-gaze frame and make digit 7 (straight down) fail to
+    // calibrate. Openness rejects only a genuine full blink. Runs before the
+    // blink/closed handling below so that handling can't preempt it.
+    if (calibCapture?.active && Math.max(frame.openA, frame.openB) > 0.08) {
+      calibCapture.frames.push(mapper.correctedGaze(frame, now));
+    }
     updateStatus();
     return;
   }
@@ -272,6 +307,7 @@ function updateStatus() {
   if (eyesClosed) return setStatus("Eyes closed…", "ok");
   if (lastFrame.turn > 0.4) return setStatus("Turn to face the camera", "warn");
   if (mode === "tune") return setStatus("Fine-tuning…", "active");
+  if (mode === "calib") return setStatus("Calibrating…", "active");
   if (!mapper.stable) return setStatus("Finding their center…", "active");
   if (!lastResult) return setStatus("Tracking…", "ok");
   const g = lastResult.cls;
@@ -331,8 +367,10 @@ async function finishWord() {
   if (word) {
     // A valid word means the four digits were almost certainly correct (a
     // wrong glance usually yields no word), so use them as ground-truth
-    // calibration samples. Invalid codes are ambiguous and get discarded.
-    for (const s of samples) mapper.addSample(observerDigit(s.d), s.rx, s.ry);
+    // samples for the implicit affine calibration. Skipped once a full
+    // prototype model exists — the explicit calibration owns the mapping then,
+    // and we keep it frozen rather than letting it drift during use.
+    if (!mapper.hasModel) for (const s of samples) mapper.addSample(observerDigit(s.d), s.rx, s.ry);
     lastWord = word;
     output.textContent = word;
     addHistory(key, word);
@@ -586,42 +624,185 @@ function resetDwell() {
 }
 
 // ---------------------------------------------------------------------------
+// One-time calibration (9 board positions + center → per-person model)
+
+// Prompt each of the nine digits plus center. The digit shown is the one the
+// person sees on their board; setModel is fed the observer-frame label so the
+// model round-trips through the same MIRROR_MAP the classifier uses.
+const CALIB_STEPS = [
+  { k: "C", label: "●", prompt: "Look straight at the camera" },
+  ...["0", "1", "2", "3", "4", "5", "6", "7", "8"].map((d) => ({
+    k: d,
+    label: d,
+    prompt: `Look at ${DIGIT_WORDS[+d]}`,
+  })),
+];
+
+let calibAborted = false;
+
+async function runCalibrate() {
+  const dialog = $("calibDialog");
+  mode = "calib";
+  calibAborted = false;
+  $("calibIntro").hidden = false;
+  $("calibStep").hidden = true;
+  $("calibResult").hidden = true;
+  $("calibStart").hidden = false;
+  $("calibCancel").textContent = "Cancel";
+  if (!dialog.open) dialog.showModal();
+
+  await new Promise((resolve) => {
+    $("calibStart").onclick = resolve;
+    $("calibCancel").onclick = () => { calibAborted = true; resolve(); };
+  });
+  if (calibAborted) return endCalibrate(dialog);
+
+  $("calibIntro").hidden = true;
+  $("calibStep").hidden = false;
+  $("calibStart").hidden = true;
+  const progress = $("calibProgress");
+
+  const byPos = {};
+  for (let i = 0; i < CALIB_STEPS.length && !calibAborted; i++) {
+    const step = CALIB_STEPS[i];
+    progress.value = i;
+    let ok = false;
+    for (let attempt = 0; attempt < 3 && !ok && !calibAborted; attempt++) {
+      $("calibBig").textContent = step.label;
+      $("calibText").textContent = step.prompt + (attempt ? " — once more, hold steady" : "");
+      await speech.speak(step.prompt + (attempt ? ". Once more." : ""));
+      await sleep(400);
+      if (calibAborted) break;
+      calibCapture = { active: true, frames: [] };
+      $("calibBig").classList.add("capturing");
+      await sleep(1400);
+      calibCapture.active = false;
+      $("calibBig").classList.remove("capturing");
+      if (calibCapture.frames.length >= 5) {
+        // Key by observer-frame digit (identity in partner mode); "C" stays "C".
+        byPos[step.k === "C" ? "C" : observerDigit(step.k)] = calibCapture.frames;
+        speech.beep(990, 0.07);
+        ok = true;
+      } else {
+        speech.buzz();
+      }
+    }
+    if (!ok && !calibAborted) {
+      $("calibResult").textContent =
+        "Couldn't see the eyes well enough. Check lighting and distance, then try again.";
+      $("calibResult").hidden = false;
+      $("calibStep").hidden = true;
+      await speech.speak("Calibration failed. Check lighting and try again.");
+      return endCalibrate(dialog);
+    }
+  }
+  calibCapture = null;
+  if (calibAborted) return endCalibrate(dialog);
+
+  progress.value = CALIB_STEPS.length;
+  $("calibStep").hidden = true;
+  $("calibResult").hidden = false;
+  const okModel = mapper.setModel(byPos);
+  if (okModel) {
+    $("calibResult").textContent = "Calibrated! Remembered on this device. Run the Test to check accuracy.";
+    speech.chime();
+    await speech.speak("Calibration complete.");
+  } else {
+    $("calibResult").textContent =
+      "The eye movements were too small or inconsistent to build a mapping. Calibration was not applied.";
+    await speech.speak("Calibration not applied.");
+  }
+  updateCalibState();
+  $("calibCancel").textContent = "Done";
+  await new Promise((resolve) => ($("calibCancel").onclick = resolve));
+  endCalibrate(dialog);
+}
+
+function endCalibrate(dialog) {
+  calibCapture = null;
+  $("calibCancel").textContent = "Cancel";
+  dialog.close();
+  mode = "track";
+  resetDwell();
+}
+
+function updateCalibState() {
+  $("calibState").textContent = mapper.hasModel ? "Calibrated ✓" : "";
+  $("calibResetBtn").hidden = !mapper.hasModel;
+}
+
+// ---------------------------------------------------------------------------
 // Accuracy test
+
+// Wait for the next committed digit (or null on timeout).
+function captureCommit(ms = 8000) {
+  return new Promise((resolve) => {
+    testResolver = resolve;
+    setTimeout(() => {
+      if (testResolver) { testResolver = null; resolve(null); }
+    }, ms);
+  });
+}
+
+// One measurement round: prompt each of the nine digits once (shuffled) and
+// count how many were classified correctly. Returns {hits, total}.
+async function testRound() {
+  const targets = [..."012345678"].sort(() => Math.random() - 0.5);
+  let hits = 0, done = 0;
+  for (const t of targets) {
+    if (mode !== "test") break;
+    output.textContent = `Look toward ${t}  (${done}/${targets.length})`;
+    await speech.speak(DIGIT_WORDS[+t]);
+    const got = await captureCommit();
+    done++;
+    // Prompt is ground truth. Feed the implicit calibrator only when there's
+    // no explicit model (with a model the mapping stays frozen during use).
+    if (!mapper.hasModel && got !== null && lastCommitVec) {
+      mapper.addSample(observerDigit(t), lastCommitVec.rx, lastCommitVec.ry);
+    }
+    lastCommitVec = null;
+    if (got === t) { hits++; speech.beep(990, 0.1); } else speech.buzz();
+    await sleep(500);
+  }
+  return { hits, total: targets.length };
+}
+
+// per-glance %, and the implied whole-code % (four independent glances → p^4),
+// which is the number that actually matters for entering a 4-digit word solo.
+const perGlancePct = (r) => Math.round((r.hits / r.total) * 100);
+const wholeCodePct = (r) => Math.round(Math.pow(r.hits / r.total, 4) * 100);
+const roundLine = (r) => `${r.hits}/${r.total} glances (${perGlancePct(r)}%), whole code ≈ ${wholeCodePct(r)}%`;
 
 async function runTest() {
   mode = "test";
   resetDwell();
-  const targets = [..."012345678"].sort(() => Math.random() - 0.5);
-  let hits = 0, done = 0;
   output.textContent = "Test starting…";
   await speech.speak("Accuracy test. Look toward each number I say, then back to center.");
-  for (const t of targets) {
-    if (mode !== "test") return; // aborted
-    output.textContent = `Look toward ${t}  (${done}/${targets.length})`;
-    await speech.speak(DIGIT_WORDS[+t]);
-    const got = await new Promise((resolve) => {
-      testResolver = resolve;
-      setTimeout(() => {
-        if (testResolver) { testResolver = null; resolve(null); }
-      }, 8000);
-    });
-    done++;
-    // We told them which number to look at, so the prompt is ground truth —
-    // feed it to the calibrator whether or not the classification was right
-    // (the corrective cases are exactly the ones worth learning from).
-    if (got !== null && lastCommitVec) mapper.addSample(observerDigit(t), lastCommitVec.rx, lastCommitVec.ry);
-    lastCommitVec = null;
-    if (got === t) {
-      hits++;
-      speech.beep(990, 0.1);
-    } else {
-      speech.buzz();
-    }
-    await sleep(600);
-  }
-  const pct = Math.round((hits / targets.length) * 100);
-  output.textContent = `Test: ${hits}/${targets.length} correct (${pct}%)`;
-  await speech.speak(`${hits} of ${targets.length} correct.`);
+  const before = await testRound();
+  if (mode !== "test") { mode = "track"; resetDwell(); return; }
+
+  // Post-reposition: the real question for a solo wheelchair user is whether
+  // accuracy survives being re-seated with only an automatic recenter — no
+  // recalibration. Have them move, then re-anchor the center and measure again.
+  output.textContent = `Before: ${roundLine(before)} · Now reposition…`;
+  await speech.speak(
+    "Now change position. Lean back and sit again, or have someone move you and put you back. Then look at the camera and hold still.",
+  );
+  await sleep(6000);
+  if (mode !== "test") { mode = "track"; resetDwell(); return; }
+  recenter(true); // re-anchor the frozen center to the new resting pose
+  const settleStart = performance.now();
+  while (!mapper.stable && performance.now() - settleStart < 9000 && mode === "test") await sleep(150);
+  await sleep(400);
+
+  output.textContent = `Before: ${roundLine(before)} · After reposition, testing…`;
+  await speech.speak("Testing again.");
+  const after = await testRound();
+
+  output.textContent = `Before reposition: ${roundLine(before)}  |  After reposition + recenter: ${roundLine(after)}`;
+  await speech.speak(
+    `Before repositioning, ${perGlancePct(before)} percent per glance. After, ${perGlancePct(after)} percent.`,
+  );
   mode = "track";
   resetDwell();
 }
@@ -722,6 +903,16 @@ function initSettingsUI() {
     saveSettings();
   });
 
+  $("calibBtn").addEventListener("click", () => {
+    $("settingsDialog").close();
+    runCalibrate();
+  });
+  $("calibResetBtn").addEventListener("click", () => {
+    mapper.removeModel();
+    updateCalibState();
+  });
+  updateCalibState();
+
   $("tuneBtn").addEventListener("click", () => {
     $("settingsDialog").close();
     runTune();
@@ -767,7 +958,23 @@ $("clearBtn").addEventListener("click", () => {
   pendingSamples = [];
   renderSlots();
 });
+$("recenterBtn").addEventListener("click", () => recenter(false));
 $("testBtn").addEventListener("click", () => runTest());
+
+// Re-find the resting gaze. Used when the person shifts or the phone is moved:
+// it reopens the (now frozen) center lock so a fresh, correct center is learned
+// from where their eyes actually rest. Because a calibrated model stores each
+// digit as an offset from the center, re-anchoring the center is all that's
+// needed after a wheelchair transfer — the learned shape moves with them, no
+// recalibration. `auto` is the hands-free path (a beep, no speech) fired when
+// the face returns after an absence.
+function recenter(auto = false) {
+  mapper.resetCenterLock();
+  resetDwell();
+  setStatus("Finding their center…", "active");
+  if (auto) speech.beep(440, 0.05, 0.08);
+  else speech.speak("Recentering. Look toward the camera.");
+}
 
 // ---------------------------------------------------------------------------
 // Startup

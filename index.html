@@ -74,6 +74,7 @@
           <button id="speakBtn" title="Speak the last word again">🔊 Speak</button>
           <button id="backspaceBtn" title="Remove last digit (or they blink ~1 s)">⌫ Undo</button>
           <button id="clearBtn" title="Clear the code (or they blink ~3 s)">Clear</button>
+          <button id="recenterBtn" title="Re-find their resting gaze after they or the phone move">🎯 Recenter</button>
           <button id="testBtn" title="Measure gaze accuracy">✓ Test</button>
         </div>
 
@@ -121,6 +122,32 @@
         </div>
       </dialog>
 
+      <dialog id="calibDialog">
+        <h2>Calibrate <small>(one time)</small></h2>
+        <div id="calibIntro">
+          <p>
+            Mount the phone where it will stay, then have the person look at each
+            number as prompted. Takes about 20 seconds and is remembered on this
+            device.
+          </p>
+          <ul>
+            <li>Head still — eyes only.</li>
+            <li>Hold each look until the beep.</li>
+            <li>Redo this if the phone is remounted or the seating changes a lot.</li>
+          </ul>
+        </div>
+        <div id="calibStep" hidden>
+          <div id="calibBig">●</div>
+          <p id="calibText"></p>
+          <progress id="calibProgress" max="10" value="0"></progress>
+        </div>
+        <p id="calibResult" hidden></p>
+        <div class="row">
+          <button id="calibCancel">Cancel</button>
+          <button id="calibStart" class="primary">Start</button>
+        </div>
+      </dialog>
+
       <dialog id="settingsDialog">
         <h2>Settings</h2>
         <label class="setting">
@@ -158,6 +185,15 @@
           Speech rate:
           <input type="range" id="rateRange" min="0.5" max="1.5" step="0.1" />
         </label>
+        <div class="setting tuneRow">
+          <button id="calibBtn">Calibrate for this person…</button>
+          <button id="calibResetBtn" hidden>Remove calibration</button>
+          <span id="calibState"></span>
+        </div>
+        <small class="settingHint">
+          A one-time, ~20-second calibration. Needed for reliable use — do it once
+          per person with the phone mounted where it will stay.
+        </small>
         <div class="setting tuneRow">
           <button id="tuneBtn">Fine-tune for this person…</button>
           <button id="tuneResetBtn" hidden>Remove tuning</button>
