@@ -136,15 +136,14 @@ export const DIGIT_ANGLE = { 4: 0, 0: 45, 1: 75, 2: 105, 3: 135, 5: 180, 8: 230,
 // mirror image of it (4 = "my right", not "my left").
 export const MIRROR_MAP = { 0: "3", 1: "2", 2: "1", 3: "0", 4: "5", 5: "4", 6: "8", 7: "7", 8: "6", C: "C", "?": "?" };
 
-const MODEL_KEY = "eyebliss.model.v1";
+// v2 adds the per-axis noise estimate, which can only be measured while the
+// calibration frames are in hand — so a v1 model can't be migrated forward.
+const MODEL_KEY = "eyebliss.model.v2";
+localStorage.removeItem("eyebliss.model.v1");
 
 // The nine board digits, observer-frame (the frame the classifier works in).
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
 const ZERO_VEC = { x: 0, y: 0, m: 0 };
-
-// Even a partial lid closure corrupts the vertical estimate (it reads as a
-// downward glance), so classification is gated well below the "closed" level.
-export const BLINK_GATE = 0.35;
 
 // Head-motion compensation. The iris-in-corner gaze estimate is head-relative
 // but not head-pose-invariant: when the head turns or tilts while the eyes
@@ -176,6 +175,42 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 // the resting gaze.
 const NOLOCK = new URLSearchParams(location.search).has("nolock");
 
+// Classification thresholds, in units of the person's own measurement noise
+// (see measureNoise). Because the unit is a standard deviation rather than a
+// fraction of eye travel, these mean the same thing for a person with a wide
+// gaze range and one with a cramped one.
+const MARGIN_SIGMA = 1.0; // top two digits closer than this apart → refuse
+const OUTLIER_SIGMA = 5.0; // nothing within this of the gaze → refuse
+const MIN_SIGMA = 0.01; // floor, so a perfectly still capture can't divide by ~0
+
+// Per-axis measurement noise, from how much the gaze wandered *within* each
+// held calibration pose. Distances are then measured in standard deviations
+// per axis rather than raw gaze units, which is what makes the thresholds
+// above comparable across the two axes.
+//
+// This matters because the vertical axis is the noisier one: extractFrame
+// divides the vertical iris offset by 0.1 and the horizontal by 0.15, so the
+// same landmark jitter lands ~1.5x larger vertically, on top of the vertical
+// eye range being the smaller of the two to begin with. Weighting both axes
+// equally lets that extra vertical jitter carry as much weight as a real
+// horizontal movement.
+//
+// Spread is measured as a median absolute deviation (scaled to a Gaussian
+// sigma) and pooled across poses, so one pose where the person glanced away
+// mid-capture doesn't set the noise level for the whole model.
+function measureNoise(byPos) {
+  const med = (a) => a.sort((m, n) => m - n)[a.length >> 1];
+  const devs = { gx: [], gy: [] };
+  for (const frames of Object.values(byPos)) {
+    for (const k of ["gx", "gy"]) {
+      const c = med(frames.map((f) => f[k]));
+      for (const f of frames) devs[k].push(Math.abs(f[k] - c));
+    }
+  }
+  const sigma = (a) => Math.max(1.4826 * (a.length ? med(a) : 0), MIN_SIGMA);
+  return { x: sigma(devs.gx), y: sigma(devs.gy) };
+}
+
 export class GazeMapper {
   constructor() {
     this.c = { x: 0, y: 0 }; // live resting-gaze center, in head-corrected gaze space
@@ -186,7 +221,7 @@ export class GazeMapper {
     this.model = null;
     try {
       const s = JSON.parse(localStorage.getItem(MODEL_KEY) || "null");
-      if (s && s.protos && s.scale) this.model = s;
+      if (s && s.protos && s.scale && s.center && s.noise) this._useModel(s);
     } catch {
       /* ignore corrupt model */
     }
@@ -239,15 +274,27 @@ export class GazeMapper {
     const mags = DIGITS.map((d) => Math.hypot(protos[d].x, protos[d].y)).sort((a, b) => a - b);
     const scale = mags[mags.length >> 1] || 0;
     if (scale < 0.05) return false; // barely moved — unusable calibration
-    this.model = { protos, scale, center: { x: cx, y: cy } };
+    this._useModel({ protos, scale, center: { x: cx, y: cy }, noise: measureNoise(byPos) });
     this.c = { x: cx, y: cy };
     this.stable = true;
     localStorage.setItem(MODEL_KEY, JSON.stringify(this.model));
     return true;
   }
 
+  // Adopt a model and pre-divide its prototypes by the per-axis noise, so the
+  // per-frame hot loop compares points that are already in sigma units.
+  _useModel(model) {
+    this.wp = {};
+    for (const d of DIGITS) {
+      const p = model.protos[d];
+      if (p) this.wp[d] = { x: p.x / model.noise.x, y: p.y / model.noise.y };
+    }
+    this.model = model;
+  }
+
   removeModel() {
     this.model = null;
+    this.wp = null;
     localStorage.removeItem(MODEL_KEY);
     this.resetCenterLock();
   }
@@ -336,35 +383,43 @@ export class GazeMapper {
   }
 
   // Nearest learned prototype in head-corrected gaze space, re-anchored to the
-  // live center. reach tunes how "sticky" rest is.
+  // live center. Distances are measured in per-axis noise sigma (see
+  // measureNoise), so the vertical axis — the noisier and usually the shorter
+  // of the two — is weighted by how trustworthy it actually is on this person
+  // rather than counting the same as the horizontal. reach tunes how "sticky"
+  // rest is. The returned x/y/m stay in eye-travel units for the overlay.
   _classifyModel(gx, gy, reach) {
     const vx = gx - this.c.x;
     const vy = gy - this.c.y;
     const scale = this.model.scale || 1;
     const v = { x: vx / scale, y: vy / scale, m: Math.hypot(vx, vy) / scale };
+    const nx = vx / this.model.noise.x;
+    const ny = vy / this.model.noise.y;
     let best = null, bestD = Infinity, second = Infinity;
     for (const d of DIGITS) {
-      const p = this.model.protos[d];
-      const dist = Math.hypot(vx - p.x, vy - p.y);
+      const p = this.wp[d];
+      const dist = Math.hypot(nx - p.x, ny - p.y);
       if (dist < bestD) { second = bestD; bestD = dist; best = d; }
       else if (dist < second) second = dist;
     }
     // Distance to rest (the calibration center is the origin here), biased by
     // the reach slider: a larger "eye travel needed" makes rest win more often,
     // so small drifts stay at center instead of registering a digit.
-    const dC = v.m * scale * (0.6 / reach);
+    const dC = Math.hypot(nx, ny) * (0.6 / reach);
     if (dC <= bestD) return this._result("C", v);
     // Refuse to guess when two digits are almost equally close, or when the
     // gaze lands far outside every learned cluster (e.g. a large head move).
-    if ((second - bestD) / scale < 0.12) return this._result("?", v);
-    if (bestD / scale > 1.6) return this._result("?", v);
+    if (second - bestD < MARGIN_SIGMA) return this._result("?", v);
+    if (bestD > OUTLIER_SIGMA) return this._result("?", v);
     return this._result(best, v);
   }
 
   // reach tunes the rest/center dead-zone (see _classifyModel). Returns "?"
-  // until the device has been calibrated for this person.
+  // until the device has been calibrated for this person. The caller (app.js)
+  // already screens out genuine eye closure before this is called — using
+  // openness, not the blink blendshape, since a downward glance at digit 7
+  // naturally lowers the lids and reads as a partial blink.
   classify(frame, reach = 0.6, now = performance.now()) {
-    if (frame.blink > BLINK_GATE) return this._result("?", ZERO_VEC, true);
     const { dt, gx, gy } = this._advance(frame, now);
     this._centerLock(gx, gy, now);
     if (!this.model) return this._result("?", ZERO_VEC);
@@ -378,11 +433,10 @@ export class GazeMapper {
     return this._classifyModel(this.sg.x, this.sg.y, reach);
   }
 
-  _result(cls, v, gated = false) {
+  _result(cls, v) {
     return {
       cls,
       x: v.x, y: v.y, m: v.m,
-      gated,
       center: this.c,
       head: { yaw: this.head.yaw, pitch: this.head.pitch },
       stable: this.stable,

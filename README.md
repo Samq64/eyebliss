@@ -3,7 +3,7 @@
 An eye-gaze version of [Bliss Board for C.A.R.E.](https://github.com/Samq64/blissboard).
 Point a camera at the bliss board user and Eyebliss reads their eye direction,
 enters the digits, and speaks the finished word with text to speech — no manual
-typing and **no calibration**.
+typing. It needs a **one-time calibration per person**, kept on the device.
 
 The digit layout matches the C.A.R.E. convention (`images/eyes.svg`, as seen by
 the observer/camera):
@@ -44,7 +44,8 @@ get camera access.
 ## Using it
 
 1. **Start** — rear camera if a partner holds the phone, front camera for
-   self-testing. Tracking begins immediately; there is nothing to calibrate.
+   self-testing. The first run calibrates this person (ten short prompts); it
+   is remembered on the device, so later sessions start tracking immediately.
 2. Talk: the user looks toward a digit and holds until the beep, then looks
    back to center (a soft tick confirms it's ready for the next digit). After
    four digits the word is spoken and added to the history.
@@ -63,16 +64,19 @@ the overlay matches what you see.
 
 - Blink **~1 second**: delete the last digit ("Deleted").
 - Blink **~3 seconds**: clear the whole code ("Cleared").
-- The ⌫ / Clear buttons do the same for the partner.
-- Manual code entry is still available below the controls as a fallback.
+- A blink that follows a downward glance is ignored, so aiming at 7 or 8 can't
+  delete anything by accident.
 
 ### Checking and improving accuracy
 
 - **Test** prompts nine random digits and reports the hit rate, so you know
   whether to trust the tracking before a real conversation.
-- If a specific person's eye movements read poorly, Settings → **Fine-tune**
-  runs a one-time, 15-second, voice-prompted adjustment (5 gaze positions).
-  It's saved on the device — once, not per use — and can be removed anytime.
+- Settings → **Calibrate for this person** re-runs the voice-prompted
+  calibration (center plus the nine digits). It's saved on the device — once,
+  not per use — and can be removed anytime.
+- **Recenter** re-anchors the resting gaze after someone is repositioned,
+  without a recalibration. It also runs automatically when the face returns
+  after being away for a few seconds.
 - Settings → **Eye travel needed** adjusts how far the eyes must move to
   register: lower it for people with a limited range of eye motion.
 
@@ -96,12 +100,17 @@ the overlay matches what you see.
    the irises, plus eye blendshapes, at ~30 fps on-device.
 2. `js/gaze.js` fuses two head-relative gaze estimates — iris offsets within
    the eye corners (roll-invariant geometry) and MediaPipe's gaze blendshapes
-   — into one gaze vector. Because both are person-normalized, no per-user
-   calibration is needed.
-3. The vector maps to the nine digit zones by angle and magnitude, with a
-   dead zone for rest, guard bands at zone boundaries ("refuse to guess"),
-   and a resting-center baseline that continuously self-adjusts, so camera
-   moves and lighting changes never require a reset.
-4. A dwell state machine (hold the digit for the dwell time, re-arm on return
+   — into one gaze vector, then subtracts head-pose movement away from the
+   person's resting posture.
+3. Calibration records where each digit actually lands for this person, and a
+   digit is read as the nearest of those learned points. Distances are measured
+   in units of that person's own measurement noise, per axis — the vertical
+   axis is both shorter and jitterier than the horizontal, so weighting the two
+   equally would let vertical jitter outvote real horizontal movement.
+4. A dead zone holds at rest, and the classifier refuses to guess ("?") when
+   the two nearest digits are within a noise-width of each other or the gaze
+   lands far outside every learned point. A wrong digit is worse than no
+   digit, since nobody is watching to catch it.
+5. A dwell state machine (hold the digit for the dwell time, re-arm on return
    to center) turns gaze into digits; blinks handle corrections; the Web
    Speech API speaks digits and words.

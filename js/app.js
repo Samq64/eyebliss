@@ -258,10 +258,10 @@ function processFrame(frame, now) {
 
   lastResult = mapper.classify(frame, settings.reach, now);
   // Remember when the gaze was genuinely heading down. A downward glance (aiming
-  // at a bottom-row digit, especially 7) lowers the eyelids, and the blink gate
-  // blanks it to "?" before the eyes-closed threshold trips — so capture the
-  // down-ness here, while it's still visible, for the gesture guard below.
-  if (!lastResult.gated && lastResult.y > DOWN_GAZE_GUARD) lastDownGazeT = now;
+  // at a bottom-row digit, especially 7) lowers the eyelids toward the "closed"
+  // threshold above — so capture the down-ness here, while it's still visible,
+  // for the gesture guard below.
+  if (lastResult.y > DOWN_GAZE_GUARD) lastDownGazeT = now;
   // Self mode: report digits in the user's own frame (4 = their right),
   // the mirror image of the observer-view eyes.svg convention.
   if (settings.mirror) lastResult.cls = MIRROR_MAP[lastResult.cls];
@@ -454,7 +454,7 @@ function drawOverlay(frame) {
   // Live tracking numbers for troubleshooting (Settings → diagnostics).
   if (settings.diag && lastResult) {
     const lines = [
-      `x ${lastResult.x >= 0 ? "+" : ""}${lastResult.x.toFixed(2)}  y ${lastResult.y >= 0 ? "+" : ""}${lastResult.y.toFixed(2)}  m ${lastResult.m.toFixed(2)}${lastResult.gated ? "  blink" : ""}`,
+      `x ${lastResult.x >= 0 ? "+" : ""}${lastResult.x.toFixed(2)}  y ${lastResult.y >= 0 ? "+" : ""}${lastResult.y.toFixed(2)}  m ${lastResult.m.toFixed(2)}`,
       `ctr ${lastResult.center.x >= 0 ? "+" : ""}${lastResult.center.x.toFixed(2)} ${lastResult.center.y >= 0 ? "+" : ""}${lastResult.center.y.toFixed(2)}  ${lastResult.stable ? "locked" : "locking…"}`,
       // Head pose: Δ is the deviation from resting posture that gets compensated.
       `head yaw ${fmt(frame.headYaw)} pit ${fmt(frame.headPitch)}  Δ ${fmt(frame.headYaw - lastResult.head.yaw)} ${fmt(frame.headPitch - lastResult.head.pitch)}${settings.headComp ? "" : "  off"}`,
@@ -474,7 +474,7 @@ function drawOverlay(frame) {
   }
 
   // Live gaze dot: crosses the ring exactly when a digit can register.
-  if (lastResult && !lastResult.gated) {
+  if (lastResult) {
     const m = Math.min(lastResult.m / settings.reach, 1.4);
     const ang = Math.atan2(-lastResult.y, lastResult.x);
     const gx = cx + mir * Math.cos(ang) * m * R;
